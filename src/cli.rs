@@ -1,0 +1,256 @@
+//! Command-line interface: `scanner scan --path <DIR> --rules <DIR> ...`
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::analysis::{AuthConfig, RouteInfo, extract_routes_full};
+use crate::ir::lower_module;
+use crate::parser::{ParseReport, collect_python_files, parse_files};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "scanner",
+    version,
+    about = "Python SAST scanner for Flask and FastAPI apps"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Scan a directory of Python files.
+    Scan(ScanArgs),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    #[value(name = "terminal")]
+    #[default]
+    Terminal,
+    #[value(name = "sarif")]
+    Sarif,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ScanArgs {
+    /// Directory (or single .py file) to scan.
+    #[arg(long)]
+    pub path: PathBuf,
+    /// Directory containing the rule definitions.
+    #[arg(long)]
+    pub rules: PathBuf,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Terminal)]
+    pub format: Format,
+    /// Write the report to this file instead of stdout.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+}
+
+/// Run the CLI and return the process exit code:
+/// 0 = no findings, 1 = findings, 2 = scanner error (handled by `main`).
+pub fn execute(cli: Cli) -> Result<u8> {
+    match cli.command {
+        Command::Scan(args) => scan(args),
+    }
+}
+
+fn scan(args: ScanArgs) -> Result<u8> {
+    if !args.path.exists() {
+        bail!("path does not exist: {}", args.path.display());
+    }
+    if !args.rules.is_dir() {
+        bail!(
+            "rules path is not an existing directory: {}",
+            args.rules.display()
+        );
+    }
+
+    let files = collect_python_files(&args.path)
+        .with_context(|| format!("failed to collect files under {}", args.path.display()))?;
+    let report = parse_files(&files);
+
+    for file in &report.parsed {
+        for (line, column) in file.error_positions() {
+            eprintln!(
+                "[parse-warning] {}:{line}:{column}: parse error, file partially parsed and kept for analysis",
+                file.path().display()
+            );
+        }
+        if let Some((line, column)) = file.truncated_at() {
+            eprintln!(
+                "[depth-warning] {}:{line}:{column}: parse-tree traversal hit depth cap; error positions past the cap may be missing",
+                file.path().display()
+            );
+        }
+    }
+    for skipped in &report.skipped {
+        eprintln!("[skipped] {skipped}");
+    }
+
+    let mut unknown_ops: usize = 0;
+    let mut routes: Vec<RouteInfo> = Vec::new();
+    for file in &report.parsed {
+        let lowered = lower_module(file);
+        for warning in lowered.depth_warnings() {
+            eprintln!(
+                "[depth-warning] {}:{}:{}: {}",
+                warning.span.path.display(),
+                warning.span.start_line(),
+                warning.span.start_column(),
+                warning.context
+            );
+        }
+        unknown_ops += lowered.unknown_ops();
+
+        // Auth names are configurable via AuthConfig at the API level;
+        // wiring them to user configuration arrives with the rules
+        // schema in Phase 4, so the scan path uses defaults until then.
+        let extraction = extract_routes_full(file, &AuthConfig::default());
+        if extraction.truncated {
+            eprintln!(
+                "[depth-warning] {}:1:1: route extraction hit depth cap; routes past the cap may be missing",
+                file.path().display()
+            );
+        }
+        routes.extend(extraction.routes);
+    }
+    routes.sort_by(|a, b| {
+        a.span
+            .path
+            .cmp(&b.span.path)
+            .then(a.span.start_byte.cmp(&b.span.start_byte))
+            .then(a.method.cmp(&b.method))
+    });
+
+    let output = match args.format {
+        Format::Terminal => render_terminal(&files, &report, unknown_ops, &routes),
+        Format::Sarif => render_sarif()?,
+    };
+
+    match &args.output {
+        Some(path) => {
+            std::fs::write(path, &output)
+                .with_context(|| format!("failed to write {}", path.display()))?;
+        }
+        None => print!("{output}"),
+    }
+
+    // Phase 1 has no findings engine yet, so a completed scan exits 0.
+    // Partially parsed files warn above and stay in the analysis set;
+    // skipped files are counted in the summary.
+    Ok(0)
+}
+
+fn render_terminal(
+    files: &[PathBuf],
+    report: &ParseReport,
+    unknown_ops: usize,
+    routes: &[RouteInfo],
+) -> String {
+    let mut out = format!(
+        "Scanned {} Python file(s).\nParsed successfully: {}\nPartially parsed: {}\nSkipped: {}\nUnknown ops: {}\n",
+        files.len(),
+        report.cleanly_parsed_count(),
+        report.partially_parsed_count(),
+        report.skipped.len(),
+        unknown_ops,
+    );
+    if !routes.is_empty() {
+        out.push_str("\nRoutes:\n");
+        out.push_str(&format!(
+            "{:<8} {:<28} {:<24} {}\n",
+            "Method", "Path", "Handler", "Auth"
+        ));
+        for route in routes {
+            out.push_str(&format!(
+                "{:<8} {:<28} {:<24} {}\n",
+                route.method, route.path, route.handler, route.auth
+            ));
+        }
+    }
+    out
+}
+
+/// Minimal SARIF 2.1.0 document for the current (empty) findings set.
+/// Full findings/code-flow output arrives with the taint engine.
+fn render_sarif() -> Result<String> {
+    let document = serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "scanner",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "rules": []
+                }
+            },
+            "results": []
+        }]
+    });
+    let mut text = serde_json::to_string_pretty(&document)?;
+    text.push('\n');
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_render_counts_files() {
+        let report = ParseReport::default();
+        let files = vec![PathBuf::from("a.py"), PathBuf::from("b.py")];
+        let text = render_terminal(&files, &report, 3, &[]);
+        assert!(text.contains("Scanned 2 Python file(s)."));
+        assert!(text.contains("Parsed successfully: 0"));
+        assert!(text.contains("Partially parsed: 0"));
+        assert!(text.contains("Skipped: 0"));
+        assert!(text.contains("Unknown ops: 3"));
+        assert!(!text.contains("Routes:"));
+    }
+
+    #[test]
+    fn terminal_render_prints_route_table() {
+        let report = ParseReport::default();
+        let files = vec![PathBuf::from("app.py")];
+        let routes = vec![RouteInfo {
+            method: "POST".to_string(),
+            path: "/users".to_string(),
+            handler: "create_user".to_string(),
+            auth: crate::analysis::AuthStatus::Unprotected,
+            sources: Vec::new(),
+            span: crate::ir::Span {
+                path: PathBuf::from("app.py"),
+                start_byte: 0,
+                end_byte: 1,
+                start_row: 0,
+                start_column: 0,
+                end_row: 0,
+                end_column: 1,
+            },
+        }];
+        let text = render_terminal(&files, &report, 0, &routes);
+        assert!(text.contains("Routes:"));
+        assert!(text.contains("Method"));
+        assert!(text.contains("POST"));
+        assert!(text.contains("/users"));
+        assert!(text.contains("create_user"));
+        assert!(text.contains("Unprotected"));
+    }
+
+    #[test]
+    fn sarif_render_is_valid_2_1_0_shape() {
+        let text = render_sarif().expect("sarif should render");
+        let value: serde_json::Value =
+            serde_json::from_str(&text).expect("sarif should be valid json");
+        assert_eq!(value["version"], "2.1.0");
+        assert_eq!(value["runs"][0]["tool"]["driver"]["name"], "scanner");
+        assert_eq!(value["runs"][0]["results"], serde_json::json!([]));
+    }
+}
