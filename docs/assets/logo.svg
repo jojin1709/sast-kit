@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" role="img" aria-label="sast-kit logo">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f74c00"/>
+      <stop offset="1" stop-color="#ffb25e"/>
+    </linearGradient>
+  </defs>
+  <path d="M60 6 104 22v34c0 30-19 50-44 58C35 106 16 86 16 56V22Z" fill="#0d1117"/>
+  <path d="M60 12 98 26v30c0 26-16 43-38 50-22-7-38-24-38-50V26Z" fill="none" stroke="url(#g)" stroke-width="5"/>
+  <circle cx="52" cy="54" r="17" fill="none" stroke="#e6edf3" stroke-width="7"/>
+  <line x1="65" y1="67" x2="82" y2="84" stroke="#e6edf3" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="52" cy="54" r="5" fill="url(#g)"/>
+</svg>

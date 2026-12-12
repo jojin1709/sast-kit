@@ -1,30 +1,170 @@
-# sast-kit
+<p align="center">
+  <img src="docs/assets/logo.svg" width="120" height="120" alt="sast-kit Logo" />
+</p>
 
-An attack-surface and auth-aware SAST scanner for Python (Flask and
-FastAPI) applications, written in Rust. It maps
-Route → Source → Propagation → Sink and reports sensitive routes with
-no visible auth.
+<h1 align="center">sast-kit</h1>
 
-## Developer
+<p align="center"><em>Find the route. Trace the taint. Catch the sink.</em></p>
 
-JOJIN JOHN
+<p align="center"><em>An attack-surface and auth-aware SAST scanner for Python Flask and FastAPI apps, written in pure Rust.</em></p>
 
-## Usage
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2ea043?style=flat-square" alt="License: MIT"></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Made%20with-Rust-DEA584?style=flat-square&amp;logo=rust&amp;logoColor=black" alt="Made with Rust"></a>
+  <a href="https://github.com/jojin1709/sast-kit"><img src="https://img.shields.io/github/stars/jojin1709/sast-kit?style=social" alt="GitHub stars"></a>
+  <a href="https://github.com/sponsors/jojin1709"><img src="https://img.shields.io/github/sponsors/jojin1709?style=social&amp;label=Sponsor" alt="GitHub Sponsors"></a>
+</p>
+
+<p align="center">Route → Source → Propagation → Sink · Auth-aware route analysis · Deterministic parallel scanning</p>
+
+<p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#example-output">Example</a> ·
+  <a href="#rules">Rules</a> ·
+  <a href="#development">Development</a> ·
+  <a href="https://github.com/jojin1709/sast-kit/issues">Issues</a>
+</p>
+
+<p align="center">Made in India 🇮🇳 by <a href="https://github.com/jojin1709">JOJIN JOHN</a> · <a href="https://github.com/sponsors/jojin1709">❤️ Sponsor me</a> · <a href="https://www.linkedin.com/in/jojin-john/">LinkedIn</a></p>
+
+<sub>sast-kit statically analyzes your source code. It never executes scanned code and reports "no visible auth" — it does not claim a route is exploitable.</sub>
+
+---
+
+## Why sast-kit
+
+- **Attack-surface first** — Maps every Flask/FastAPI route (method, path incl. blueprint/router prefixes, handler) and whether it has visible auth: `login_required`/`jwt_required`, qualifying `before_request` guards, or FastAPI `Depends`/`Security` auth dependencies.
+- **Taint from real sources** — Handler path/query/body parameters (excluding `Depends`-injected ones) and `flask.request.*` reads are taint origins, tracked through assignments, branches, loops, `try`/`except`, `with`, f-strings, `.format`, `%`, `+`, subscripts, and unpacking to a fixed point over each function's CFG.
+- **Sink precision** — Only the SQL query argument counts for `execute` (bound parameters are safe), shell-command rules distinguish `shell=True` strings from fixed-program lists, `open()` checks only the path, and requests rules check only the URL. Sanitizers remove only the sink kinds they declare; `os.path.join` is not a sanitizer.
+- **Partial files stay in analysis** — A file with parse errors keeps its tree-sitter tree, warns with file/line/column, and counts as *partially parsed* instead of being silently skipped. Files are skipped only when unreadable or unparseable to a tree, and this is counted too.
+- **Deterministic by construction** — Parallel walking/parsing with rayon, but all output is sorted, so runs are byte-identical.
+
+---
+
+## Example Output
+
+```text
+Scanned 2 Python file(s).
+Parsed successfully: 2
+Partially parsed: 0
+Skipped: 0
+Unknown ops: 0
+
+Routes:
+Method   Path                         Handler                  Auth
+GET      /users/<int:user_id>         get_user                 Protected
+POST     /users                       create_user              Unprotected
+
+Findings: 5
+tests/fixtures/vuln_app.py:22:5: python.sqli.execute: tainted data reaches SQL sink
+  taint: user_id (tests/fixtures/vuln_app.py:21) → assignment (line 21) → ... → call cursor.execute (line 22)
+tests/fixtures/vuln_app.py:48:1: python.auth.missing-route-auth: POST /users handler create_user has no visible auth
+```
+
+Suppress a finding with a comment on the same or preceding line:
+
+```python
+# sast-ignore: python.sqli.execute
+cursor.execute(query)
+```
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    SRC["Python source"] --> PARSE["tree-sitter parse<br/>(partial trees kept)"]
+    PARSE --> IR["IR lowering<br/>(per-function CFG)"]
+    PARSE --> ROUTES["Route + auth extraction"]
+    IR --> TAINT["Taint worklist<br/>(to fixed point)"]
+    ROUTES --> AUTH["Route-auth rule"]
+    TAINT --> SINK["Sink rules"]
+    AUTH --> OUT["Findings"]
+    SINK --> OUT
+```
+
+| Stage | Responsibility |
+| --- | --- |
+| `src/parser/` | `.gitignore`-respecting `.py` walk, parallel tree-sitter parsing, partial-parse warnings. |
+| `src/ir/` | Python → IR (`Assign`, `Call`, `Load`, `Store`, `Return`, `Unknown`) over petgraph CFGs, with spans and import-alias resolution. |
+| `src/analysis/` | Route/auth extraction, the taint engine, sink/sanitizer rules, and `sast-ignore` suppression. |
+| `src/cli.rs` | `scanner scan` command, terminal/SARIF output selection, exit codes. |
+
+---
+
+## Rules
+
+Rules are YAML files in a directory passed with `--rules`, loaded into typed structs with unknown fields rejected:
+
+| Rule | Kind | Detects |
+| --- | --- | --- |
+| `python.sqli.execute` | taint | User data reaching a SQL `*.execute` query argument |
+| `python.cmdi.subprocess` | taint | User data reaching a shell command (`shell=True`, `os.system`, tainted program) |
+| `python.path-traversal.open` | taint | User data reaching an `open()` path argument |
+| `python.ssrf.requests` | taint | User data reaching a `requests.*` URL argument |
+| `python.auth.missing-route-auth` | route-auth | State-changing or sink-reaching routes with no visible auth |
+
+Custom rule example:
+
+```yaml
+schema: 1
+id: python.sqli.execute
+type: taint
+description: "User-controlled data reaches a SQL execute call"
+sinks:
+  - patterns: ["*.execute"]
+    kind: sql
+    arg_index: 0
+sanitizers:
+  - pattern: "int"
+    removes: [sql]
+```
+
+Invalid rules (unknown fields, `schema != 1`, duplicate ids, unknown sink kinds) fail the scan with the file and field named.
+
+---
+
+## Quick Start
 
 ```sh
-cargo build
-scanner scan --path <DIR> --rules <DIR> [--format terminal|sarif] [--output <FILE>]
+git clone https://github.com/jojin1709/sast-kit.git
+cd sast-kit
+cargo build --release
+
+./target/release/scanner scan --path <DIR> --rules rules
+./target/release/scanner scan --path <DIR> --rules rules --format sarif --output report.sarif
 ```
 
 Exit codes: `0` = no findings, `1` = findings, `2` = scanner error.
 
-## Status
+---
 
-Built in phases (see `PROMPT.md`): skeleton/parsing, IR lowering,
-routes/auth, taint engine/rules, and reports. A file with parse errors
-is kept and analyzed as partially parsed (with a warning), never
-silently skipped or panicked on.
+## Development
 
-## License
+```sh
+cargo fmt
+cargo check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
 
-MIT — see `LICENSE`. Copyright (c) 2026 JOJIN JOHN.
+Exact-output fixture tests live in `tests/fixtures/`: `vuln_app.py` produces exactly one finding per rule, and `safe_app.py` produces none. The phased specification is in `PROMPT.md`; project rules are in `AGENTS.md`.
+
+| Phase | Scope | Status |
+| --- | --- | --- |
+| 1 | CLI, walker, tree-sitter parsing | ✅ |
+| 2 | IR lowering + per-function CFGs | ✅ |
+| 3 | Routes and auth extraction | ✅ |
+| 4 | Taint engine, rules, `sast-ignore` | ✅ |
+| 5 | Terminal traces (miette) + SARIF 2.1.0 | 🚧 |
+
+---
+
+## License & Policies
+
+sast-kit is open source under the **MIT License** — see [`LICENSE`](LICENSE). Copyright (c) 2026 JOJIN JOHN.
+
+<p align="center">
+  <sub>Developed by <strong>JOJIN JOHN</strong> · <a href="mailto:jojinn1709@gmail.com">jojinn1709@gmail.com</a> · Independent project, not affiliated with the Python Software Foundation, Flask/Pallets, or FastAPI.</sub>
+</p>
