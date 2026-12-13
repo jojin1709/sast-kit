@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset_suffix: windows-x86_64.zip
+          - os: ubuntu-latest
+            asset_suffix: linux-x86_64.tar.gz
+          - os: macos-latest
+            asset_suffix: macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --locked --release
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ASSET: scanner-${{ github.ref_name }}-${{ matrix.asset_suffix }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/scanner.exe dist/scanner.exe
+          Copy-Item rules dist/rules -Recurse
+          Copy-Item README.md, LICENSE dist/
+          Compress-Archive -Path dist/* -DestinationPath $env:ASSET
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          ASSET: scanner-${{ github.ref_name }}-${{ matrix.asset_suffix }}
+        run: |
+          mkdir -p dist
+          cp target/release/scanner dist/scanner
+          cp -r rules dist/rules
+          cp README.md LICENSE dist/
+          tar -czf "$ASSET" -C dist .
+      - name: Upload pre-release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: sast-kit ${{ github.ref_name }} (pre-release)
+          prerelease: true
+          files: ${{ env.ASSET }}
+        env:
+          ASSET: scanner-${{ github.ref_name }}-${{ matrix.asset_suffix }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

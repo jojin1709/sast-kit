@@ -110,8 +110,16 @@ pub fn analyze_module(file: &ParsedFile, rules: &[Rule]) -> Vec<Finding> {
 
     let mut findings = engine.findings;
     let sink_reached = engine.sink_reached;
+    // One note per handler: a login route registered for several
+    // methods (GET+POST) emits a single note, not one per method row.
+    let mut noted_handlers: HashSet<(PathBuf, usize)> = HashSet::new();
     for route in &routes {
         if let Some(finding) = auth_finding(route, rules, &sink_reached) {
+            if finding.is_note
+                && !noted_handlers.insert((finding.span.path.clone(), finding.span.start_byte))
+            {
+                continue;
+            }
             findings.push(finding);
         }
     }
@@ -325,10 +333,14 @@ impl<'a> Engine<'a> {
             }
             for edge in func.graph().edges(node) {
                 let succ = edge.target();
+                // Every reachable block must be analyzed at least once,
+                // even when the propagated state is empty (constant-query
+                // sinks still count for sink-reached sensitivity).
+                let existed = in_states.contains_key(&succ);
                 let mut target = in_states.get(&succ).cloned().unwrap_or_default();
                 let before = state_signature(&target);
                 join_into(&mut target, &state);
-                if state_signature(&target) != before {
+                if !existed || state_signature(&target) != before {
                     in_states.insert(succ, target);
                     queue.push_back(succ);
                 }
@@ -1139,6 +1151,55 @@ mod tests {
             "import httpx\nfrom flask import Flask, send_file\nfrom flask_login import login_required\nfrom fastapi.responses import FileResponse\nfrom urllib.request import urlopen\napp = Flask(__name__)\n\n@app.route('/img')\n@login_required\ndef img():\n    return send_file('static/logo.png')\n\n@app.route('/doc')\n@login_required\ndef doc():\n    return FileResponse('static/readme.pdf')\n\n@app.route('/fetch')\n@login_required\ndef fetch():\n    return urlopen('https://example.com/logo.png').read()\n\n@app.route('/proxy')\n@login_required\ndef proxy():\n    return httpx.get('https://example.com/').text\n",
         );
         assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn worklist_reaches_branch_blocks_with_empty_entry_state() {
+        // (a) Source read inside an if-branch, sink in the same branch:
+        // the entry state is empty, so successors must still be visited.
+        let findings = analyze_src(
+            "from flask import Flask, request\nfrom flask_login import login_required\napp = Flask(__name__)\n\n@app.route('/x', methods=['POST'])\n@login_required\ndef h():\n    if request.method == 'POST':\n        v = request.form['v']\n        cursor.execute(f\"SELECT {v}\")\n    return 'ok'\n",
+        );
+        assert_eq!(rule_lines(&findings), vec![("python.sqli.execute", 10)]);
+    }
+
+    #[test]
+    fn worklist_reaches_try_with_and_for_blocks_with_empty_entry_state() {
+        // (b) Same shape inside try / with / for blocks.
+        let findings = analyze_src(
+            "from flask import Flask, request\nfrom flask_login import login_required\napp = Flask(__name__)\n\n@app.route('/try', methods=['POST'])\n@login_required\ndef a():\n    try:\n        v = request.form['v']\n        cursor.execute(f\"SELECT {v}\")\n    except Exception:\n        pass\n    return 'ok'\n\n@app.route('/with', methods=['POST'])\n@login_required\ndef b():\n    with open('x') as fh:\n        v = request.form['v']\n        cursor.execute(f\"SELECT {v}\")\n    return 'ok'\n\n@app.route('/for', methods=['POST'])\n@login_required\ndef c():\n    for item in items:\n        v = request.form['v']\n        cursor.execute(f\"SELECT {v}\")\n    return 'ok'\n",
+        );
+        let sql_lines: Vec<usize> = findings
+            .iter()
+            .filter(|f| f.rule_id == "python.sqli.execute")
+            .map(|f| f.span.start_line())
+            .collect();
+        assert_eq!(sql_lines, vec![10, 20, 28], "findings: {findings:?}");
+    }
+
+    #[test]
+    fn worklist_constant_query_get_route_reports_missing_auth() {
+        // (c) Constant SQL sink in a GET route after a branch: the route
+        // reaches a database sink, so missing auth must be reported even
+        // though no taint ever flows.
+        let findings = analyze_src(
+            "from flask import Flask, session, redirect\napp = Flask(__name__)\n\n@app.route('/admin')\ndef admin():\n    if 'user' not in session:\n        return redirect('/login')\n    conn = get_db()\n    users = conn.execute('SELECT * FROM users').fetchall()\n    return users\n",
+        );
+        assert_eq!(
+            rule_lines(&findings),
+            vec![("python.auth.missing-route-auth", 5)]
+        );
+    }
+
+    #[test]
+    fn login_handler_emits_one_note_for_all_methods() {
+        // The constant SQL sink makes even the GET row sensitive, so
+        // without dedupe this handler would emit two identical notes.
+        let findings = analyze_src(
+            "from flask import Flask\napp = Flask(__name__)\n\n@app.route('/login', methods=['GET', 'POST'])\ndef login():\n    conn.execute('SELECT 1')\n    return 'ok'\n",
+        );
+        let notes: Vec<&Finding> = findings.iter().filter(|f| f.is_note).collect();
+        assert_eq!(notes.len(), 1, "findings: {findings:?}");
     }
 
     #[test]

@@ -6,7 +6,9 @@
 
 <p align="center"><em>Find the route. Trace the taint. Catch the sink.</em></p>
 
-<p align="center"><em>An attack-surface and auth-aware SAST scanner for Python Flask and FastAPI apps, written in pure Rust.</em></p>
+<p align="center"><em>An attack-surface and auth-aware SAST scanner for Python Flask and FastAPI apps, written in Rust.</em></p>
+
+<p align="center"><sub><strong>Status:</strong> early-stage pre-release (v0.1.1) — rules, output formats, and interfaces may change between versions.</sub></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2ea043?style=flat-square" alt="License: MIT"></a>
@@ -31,11 +33,49 @@
 
 ---
 
+## Run it
+
+**Build from source** (you need a stable Rust toolchain and a C compiler — see [Quick Start](#quick-start)):
+
+```sh
+git clone https://github.com/jojin1709/sast-kit.git
+cd sast-kit
+cargo build --release
+```
+
+On Windows the binary is `target\release\scanner.exe`; on Linux/macOS it is `./target/release/scanner`.
+
+### Scan your own folder
+
+```sh
+# Linux/macOS
+./target/release/scanner scan --path /path/to/your/app --rules rules
+
+# Windows (PowerShell)
+.\target\release\scanner.exe scan --path C:\path\to\your\app --rules rules
+```
+
+### Write SARIF output
+
+```sh
+./target/release/scanner scan --path /path/to/your/app --rules rules --format sarif --output report.sarif
+```
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | No findings (public login/register *notes* alone also exit 0) |
+| `1` | Findings reported |
+| `2` | Scanner error — e.g. invalid/missing rules (including an empty `--rules` folder), unreadable/skipped files, or no Python files found |
+
+---
+
 ## Why sast-kit
 
 - **Attack-surface first** — Maps every Flask/FastAPI route (method, path incl. blueprint/router prefixes, handler) and whether it has visible auth: `login_required`/`jwt_required`, qualifying `before_request` guards, or FastAPI `Depends`/`Security` auth dependencies.
 - **Taint from real sources** — Handler path/query/body parameters (excluding `Depends`-injected ones) and `flask.request.*` reads are taint origins, tracked through assignments, branches, loops, `try`/`except`, `with`, f-strings, `.format`, `%`, `+`, subscripts, and unpacking to a fixed point over each function's CFG.
-- **Sink precision** — Only the SQL query argument counts for `execute` (bound parameters are safe), shell-command rules distinguish `shell=True` strings from fixed-program lists, `open()` checks only the path, and requests rules check only the URL. Sanitizers remove only the sink kinds they declare; `os.path.join` is not a sanitizer.
+- **Sink precision** — Only the SQL query argument counts for `execute` (bound parameters are safe), shell-command rules distinguish `shell=True` strings from fixed-program lists, path rules check only the path argument (`open`, Flask `send_file`, FastAPI `FileResponse`), and SSRF rules check only the URL argument (`requests.*`, `httpx.*`, `urllib.request.urlopen`). Sanitizers remove only the sink kinds they declare; `os.path.join` is not a sanitizer.
 - **Partial files stay in analysis** — A file with parse errors keeps its tree-sitter tree, warns with file/line/column, and counts as *partially parsed* instead of being silently skipped. Files are skipped only when unreadable or unparseable to a tree, and this is counted too.
 - **Deterministic by construction** — Parallel walking/parsing with rayon, but all output is sorted with total-order tiebreakers, so identical invocations produce identical output.
 
@@ -192,8 +232,8 @@ Rules are YAML files in a directory passed with `--rules`, loaded into typed str
 | --- | --- | --- |
 | `python.sqli.execute` | taint | User data reaching a SQL `*.execute` query argument |
 | `python.cmdi.subprocess` | taint | User data reaching a shell command (`shell=True`, `os.system`, tainted program) |
-| `python.path-traversal.open` | taint | User data reaching an `open()` path argument |
-| `python.ssrf.requests` | taint | User data reaching a `requests.*` URL argument |
+| `python.path-traversal.open` | taint | User data reaching an `open()` / `send_file` / `FileResponse` path argument |
+| `python.ssrf.requests` | taint | User data reaching a `requests.*` / `httpx.*` / `urlopen` URL argument |
 | `python.auth.missing-route-auth` | route-auth | State-changing or sink-reaching routes with no visible auth |
 
 Custom rule example:
@@ -219,6 +259,10 @@ Invalid rules (unknown fields, `schema != 1`, duplicate ids, unknown sink kinds)
 ---
 
 ## Quick Start
+
+**Build requirements:** a stable Rust toolchain (current stable; the
+crate uses edition 2024) and a C compiler (`cc`/`clang` on Linux/macOS,
+MSVC on Windows) to compile the tree-sitter Python grammar.
 
 ```sh
 git clone https://github.com/jojin1709/sast-kit.git
@@ -257,10 +301,23 @@ Exact-output fixture tests live in `tests/fixtures/`: `vuln_app.py` produces exa
 
 ---
 
+## Tested on real apps
+
+Numbers below are from release-build scans of three **deliberately vulnerable** demo apps (static analysis only — none of them was executed), at the commits shown. The first two apps were scanned during development and directly motivated several v0.1.1 precision fixes (auth names and behavioral dependencies, login/register notes, `send_file`/`FileResponse`/`urlopen`/`httpx` sinks); the third was scanned afterwards as an independent check. TP/FP counts classify each *normal* finding (notes excluded) against the app's source.
+
+| App | Commit | Routes found | True positives | False positives | Notes | Known misses |
+| --- | --- | --- | --- | --- | --- | --- |
+| [guiadeappsec/vuln-flask-web-app](https://github.com/guiadeappsec/vuln-flask-web-app) | `b622a325` | 18/18 | 4 | 0 | 2 | SQLi, command injection, path traversal, SSRF — all via delegated helper functions (cross-function, out of scope) |
+| [amin-ale/vibe-playground](https://github.com/amin-ale/vibe-playground) | `23b0b03f` | 11/11 | 5 | 1 | 2 | None in scope (remaining holes are IDOR/mass-assignment-class, out of scope) |
+| [dev-abhrajit/VulnShop](https://github.com/dev-abhrajit/VulnShop) | `f201193c` | 11/11 | 3 | 3 | 2 | `/admin` role check (authorization, out of scope); in-body session checks are not detected as auth |
+
+"Routes found" counts method rows (one per HTTP method) against the decorators in each app's source. Notes are public login/register endpoints reported as severity notes, not findings.
+
 ## Limitations
 
 - **No cross-function or cross-file taint.** Analysis is per-function: taint does not flow through helper calls, wrapper functions (e.g. a custom `execute_read(sql)`), or across modules. Route handlers that delegate to plain helper functions will be missed.
 - **No authorization or IDOR checks.** The route-auth rule reports only routes with *no visible authentication* (and only when the route changes state or reaches a database/file sink). It does not check whether an authenticated user is authorized for a specific object (IDOR/BOLA), role, or tenant — `GET /api/notes/{id}` returning any user's note is out of scope.
+- **Auth checks inside a handler body are not detected.** Visible auth means decorators, qualifying `before_request` guards, or FastAPI dependencies. Hand-written checks in the handler body (e.g. `if 'user' not in session: redirect(...)`) are not recognized, so such routes may be reported as having no visible auth.
 - **Sink coverage is pattern-based.** Only the call patterns in `rules/*.yaml` are checked (e.g. `*.execute`, `open`/`send_file`/`FileResponse`, `requests.*`/`httpx.*`/`urlopen`); equivalent APIs under other names are missed. Sanitizers remove only the sink kinds they declare.
 - **Public auth endpoints are notes.** Login/register routes are reported as severity notes (“public auth endpoint, check rate limiting”) and never fail a scan by themselves.
 
