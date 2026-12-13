@@ -73,6 +73,9 @@ pub struct Finding {
     /// First line a `# sast-ignore:` may sit on to suppress this finding
     /// (the finding line for sinks; the decorator line for route-auth).
     pub suppress_from_line: usize,
+    /// True for informational notes (public login/register endpoints):
+    /// reported as severity note and never cause exit code 1 on their own.
+    pub is_note: bool,
 }
 
 /// Per-variable taints plus the last assigned collection/constant shape
@@ -161,6 +164,23 @@ fn sources_by_function(routes: &[RouteInfo]) -> HashMap<(PathBuf, usize), Functi
     map
 }
 
+/// Login/register-style endpoints are public by design: report them as
+/// notes (rate-limiting hint) instead of missing-auth findings.
+fn is_public_auth_endpoint(route: &RouteInfo) -> bool {
+    const TOKENS: &[&str] = &[
+        "login", "log-in", "signin", "sign-in", "register", "signup", "sign-up",
+    ];
+    let path = route.path.to_lowercase();
+    if path
+        .split('/')
+        .any(|segment| TOKENS.iter().any(|token| segment.contains(token)))
+    {
+        return true;
+    }
+    let handler = route.handler.to_lowercase();
+    handler.split('_').any(|part| TOKENS.contains(&part))
+}
+
 fn auth_finding(
     route: &RouteInfo,
     rules: &[Rule],
@@ -175,12 +195,17 @@ fn auth_finding(
         return None;
     }
     let rule = rules.iter().find(|r| r.is_route_auth())?;
+    let is_note = is_public_auth_endpoint(route);
     Some(Finding {
         rule_id: rule.id().to_string(),
-        message: format!(
-            "{} {} handler {} has no visible auth",
-            route.method, route.path, route.handler
-        ),
+        message: if is_note {
+            "public auth endpoint, check rate limiting".to_string()
+        } else {
+            format!(
+                "{} {} handler {} has no visible auth",
+                route.method, route.path, route.handler
+            )
+        },
         span: route.span.clone(),
         taint: None,
         function: route.handler.clone(),
@@ -189,6 +214,7 @@ fn auth_finding(
             route.method, route.path, route.handler
         )),
         suppress_from_line: route.decorator_line,
+        is_note,
     })
 }
 
@@ -571,6 +597,7 @@ impl<'a> Engine<'a> {
             function: self.current_function.clone(),
             route: self.current_route.clone(),
             suppress_from_line,
+            is_note: false,
         });
     }
 }
@@ -1059,6 +1086,57 @@ mod tests {
     fn sast_ignore_multiline_sink_and_above_decorator() {
         let findings = analyze_src(
             "from flask import Flask\nfrom flask_login import login_required\napp = Flask(__name__)\n\n@app.route('/a')\n@login_required\ndef a(q):\n    cursor.execute(\n        q)  # sast-ignore: python.sqli.execute\n    return q\n\n# sast-ignore: python.auth.missing-route-auth\n@app.route('/b', methods=['POST'])\ndef b(q):\n    return q\n",
+        );
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn login_route_auth_finding_is_a_note_others_are_not() {
+        let findings = analyze_src(
+            "from flask import Flask\napp = Flask(__name__)\n\n@app.route('/login', methods=['POST'])\ndef login():\n    return 'ok'\n\n@app.route('/api/notes', methods=['POST'])\ndef create_note():\n    return 'ok'\n",
+        );
+        let auth: Vec<&Finding> = findings
+            .iter()
+            .filter(|f| f.rule_id == "python.auth.missing-route-auth")
+            .collect();
+        assert_eq!(auth.len(), 2, "findings: {findings:?}");
+        let login = auth
+            .iter()
+            .find(|f| f.route.as_deref().is_some_and(|r| r.contains("/login")))
+            .expect("login finding");
+        assert!(login.is_note);
+        assert_eq!(login.message, "public auth endpoint, check rate limiting");
+        let notes = auth
+            .iter()
+            .find(|f| f.route.as_deref().is_some_and(|r| r.contains("/api/notes")))
+            .expect("notes finding");
+        assert!(!notes.is_note);
+        assert!(notes.message.contains("has no visible auth"));
+    }
+
+    #[test]
+    fn new_sinks_flag_tainted_args() {
+        let findings = analyze_src(
+            "import httpx\nfrom flask import Flask, send_file as sf\nfrom flask_login import login_required\nfrom fastapi.responses import FileResponse\nfrom urllib.request import urlopen\napp = Flask(__name__)\n\n@app.route('/img')\n@login_required\ndef img(name):\n    return sf(name)\n\n@app.route('/doc')\n@login_required\ndef doc(name):\n    return FileResponse(name)\n\n@app.route('/fetch')\n@login_required\ndef fetch(url):\n    return urlopen(url).read()\n\n@app.route('/proxy')\n@login_required\ndef proxy(url):\n    return httpx.get(url).text\n",
+        );
+        let path_lines: Vec<usize> = findings
+            .iter()
+            .filter(|f| f.rule_id == "python.path-traversal.open")
+            .map(|f| f.span.start_line())
+            .collect();
+        let ssrf_lines: Vec<usize> = findings
+            .iter()
+            .filter(|f| f.rule_id == "python.ssrf.requests")
+            .map(|f| f.span.start_line())
+            .collect();
+        assert_eq!(path_lines, vec![11, 16], "findings: {findings:?}");
+        assert_eq!(ssrf_lines, vec![21, 26], "findings: {findings:?}");
+    }
+
+    #[test]
+    fn new_sinks_ignore_constant_args() {
+        let findings = analyze_src(
+            "import httpx\nfrom flask import Flask, send_file\nfrom flask_login import login_required\nfrom fastapi.responses import FileResponse\nfrom urllib.request import urlopen\napp = Flask(__name__)\n\n@app.route('/img')\n@login_required\ndef img():\n    return send_file('static/logo.png')\n\n@app.route('/doc')\n@login_required\ndef doc():\n    return FileResponse('static/readme.pdf')\n\n@app.route('/fetch')\n@login_required\ndef fetch():\n    return urlopen('https://example.com/logo.png').read()\n\n@app.route('/proxy')\n@login_required\ndef proxy():\n    return httpx.get('https://example.com/').text\n",
         );
         assert!(findings.is_empty(), "findings: {findings:?}");
     }

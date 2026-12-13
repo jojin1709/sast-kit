@@ -100,8 +100,10 @@ fn scan_without_parse_errors_exits_zero() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Partially parsed: 0"), "stdout: {stdout}");
     assert!(stdout.contains("Skipped: 0"), "stdout: {stdout}");
-    // The lambda body is unhandled and counted as Unknown.
+    // The lambda body is unhandled and counted as Unknown, grouped by kind.
     assert!(stdout.contains("Unknown ops: 1"), "stdout: {stdout}");
+    assert!(stdout.contains("Unknown ops by kind:"), "stdout: {stdout}");
+    assert!(stdout.contains("lambda: 1"), "stdout: {stdout}");
 
     fs::remove_dir_all(&base).expect("cleanup");
 }

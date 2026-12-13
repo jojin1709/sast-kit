@@ -102,6 +102,8 @@ fn scan(args: ScanArgs) -> Result<u8> {
     }
 
     let mut unknown_ops: usize = 0;
+    let mut unknown_by_kind: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     let mut routes: Vec<RouteInfo> = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
     let mut sources: HashMap<PathBuf, String> = HashMap::new();
@@ -118,6 +120,9 @@ fn scan(args: ScanArgs) -> Result<u8> {
             );
         }
         unknown_ops += lowered.unknown_ops();
+        for (kind, count) in lowered.unknown_by_kind() {
+            *unknown_by_kind.entry(kind).or_insert(0) += count;
+        }
 
         // Auth names are configurable via AuthConfig at the API level;
         // wiring them to user configuration arrives with the rules
@@ -141,9 +146,15 @@ fn scan(args: ScanArgs) -> Result<u8> {
     });
 
     let output = match args.format {
-        Format::Terminal => {
-            render_terminal(&files, &report, unknown_ops, &routes, &findings, &sources)
-        }
+        Format::Terminal => render_terminal(
+            &files,
+            &report,
+            unknown_ops,
+            &routes,
+            &findings,
+            &sources,
+            &unknown_by_kind,
+        ),
         Format::Sarif => crate::report::render_sarif(&findings, &rules, &args.path, &sources)?,
     };
 
@@ -167,7 +178,12 @@ fn scan(args: ScanArgs) -> Result<u8> {
             report.skipped.len()
         );
     }
-    Ok(if findings.is_empty() { 0 } else { 1 })
+    // Notes (public login/register endpoints) alone never fail the scan.
+    Ok(if findings.iter().any(|f| !f.is_note) {
+        1
+    } else {
+        0
+    })
 }
 
 fn render_terminal(
@@ -177,6 +193,7 @@ fn render_terminal(
     routes: &[RouteInfo],
     findings: &[Finding],
     sources: &HashMap<PathBuf, String>,
+    unknown_by_kind: &std::collections::BTreeMap<String, usize>,
 ) -> String {
     let mut out = format!(
         "Scanned {} Python file(s).\nParsed successfully: {}\nPartially parsed: {}\nSkipped: {}\nUnknown ops: {}\n",
@@ -186,6 +203,14 @@ fn render_terminal(
         report.skipped.len(),
         unknown_ops,
     );
+    if !unknown_by_kind.is_empty() {
+        out.push_str("Unknown ops by kind:\n");
+        let mut grouped: Vec<(&String, &usize)> = unknown_by_kind.iter().collect();
+        grouped.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (kind, count) in grouped {
+            out.push_str(&format!("  {kind}: {count}\n"));
+        }
+    }
     if !routes.is_empty() {
         out.push_str("\nRoutes:\n");
         out.push_str(&format!(
@@ -199,7 +224,15 @@ fn render_terminal(
             ));
         }
     }
-    out.push_str(&format!("\nFindings: {}\n", findings.len()));
+    let note_count = findings.iter().filter(|f| f.is_note).count();
+    let normal_count = findings.len() - note_count;
+    if note_count > 0 {
+        out.push_str(&format!(
+            "\nFindings: {normal_count} ({note_count} notes)\n"
+        ));
+    } else {
+        out.push_str(&format!("\nFindings: {normal_count}\n"));
+    }
     for finding in findings {
         let source = sources.get(&finding.span.path).map(String::as_str);
         out.push_str(&crate::report::render_finding(finding, source));
@@ -215,7 +248,15 @@ mod tests {
     fn terminal_render_counts_files() {
         let report = ParseReport::default();
         let files = vec![PathBuf::from("a.py"), PathBuf::from("b.py")];
-        let text = render_terminal(&files, &report, 3, &[], &[], &HashMap::new());
+        let text = render_terminal(
+            &files,
+            &report,
+            3,
+            &[],
+            &[],
+            &HashMap::new(),
+            &std::collections::BTreeMap::new(),
+        );
         assert!(text.contains("Scanned 2 Python file(s)."));
         assert!(text.contains("Parsed successfully: 0"));
         assert!(text.contains("Partially parsed: 0"));
@@ -245,7 +286,15 @@ mod tests {
             },
             decorator_line: 1,
         }];
-        let text = render_terminal(&files, &report, 0, &routes, &[], &HashMap::new());
+        let text = render_terminal(
+            &files,
+            &report,
+            0,
+            &routes,
+            &[],
+            &HashMap::new(),
+            &std::collections::BTreeMap::new(),
+        );
         assert!(text.contains("Routes:"));
         assert!(text.contains("Method"));
         assert!(text.contains("POST"));

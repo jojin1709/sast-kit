@@ -62,6 +62,7 @@ impl Default for AuthConfig {
                 .map(str::to_string)
                 .collect(),
             fastapi_dependency_names: [
+                "current_user",
                 "get_current_user",
                 "get_current_active_user",
                 "get_current_superuser",
@@ -150,6 +151,10 @@ struct Extractor<'a> {
     dep_factories: HashSet<String>,
     /// Constructor import aliases (`FastAPI as FA` -> `FA` maps to `FastAPI`).
     constructor_aliases: HashMap<String, String>,
+    /// Same-file dependency functions that raise HTTPException 401/403:
+    /// they count as auth regardless of their name. A dependency that
+    /// merely returns data (e.g. `get_db`) does not.
+    behavioral_auth_deps: HashSet<String>,
     truncated: bool,
 }
 
@@ -185,6 +190,7 @@ impl<'a> Extractor<'a> {
                 .into_iter()
                 .collect(),
             constructor_aliases: HashMap::new(),
+            behavioral_auth_deps: HashSet::new(),
             truncated: false,
         }
     }
@@ -277,6 +283,9 @@ impl<'a> Extractor<'a> {
                 "decorated_definition" => {
                     self.check_before_request_guard(node);
                 }
+                "function_definition" => {
+                    self.check_behavioral_auth_dep(node);
+                }
                 _ => {}
             }
             for child in named_children(node).into_iter().rev() {
@@ -327,6 +336,43 @@ impl<'a> Extractor<'a> {
                 self.before_request_receivers.insert(receiver);
             }
         }
+    }
+
+    fn check_behavioral_auth_dep(&mut self, definition: Node<'_>) {
+        let Some(name_node) = definition.child_by_field_name("name") else {
+            return;
+        };
+        let Some(body) = definition.child_by_field_name("body") else {
+            return;
+        };
+        let raises_auth_error = self.subtree_any(body, |this, node| {
+            if node.kind() != "call" {
+                return false;
+            }
+            let Some(func) = node.child_by_field_name("function") else {
+                return false;
+            };
+            if this.final_name(func) != "HTTPException" {
+                return false;
+            }
+            let (positional, kwargs) = this.call_arguments(node);
+            let positional_code = positional.first().map(|arg| this.text(*arg));
+            if matches!(positional_code.as_deref(), Some("401") | Some("403")) {
+                return true;
+            }
+            kwargs
+                .get("status_code")
+                .is_some_and(|value| matches!(this.text(*value).as_str(), "401" | "403"))
+        });
+        if raises_auth_error {
+            self.behavioral_auth_deps.insert(self.text(name_node));
+        }
+    }
+
+    fn is_auth_dep_name(&self, node: Node<'_>) -> bool {
+        let name = self.final_name(node);
+        self.config.fastapi_dependency_names.contains(&name)
+            || self.behavioral_auth_deps.contains(&name)
     }
 
     fn process_registration_calls(&mut self) {
@@ -820,18 +866,12 @@ impl<'a> Extractor<'a> {
     fn dep_call_is_auth(&self, call: Node<'_>) -> bool {
         let (positional, kwargs) = self.call_arguments(call);
         if let Some(first) = positional.first()
-            && self
-                .config
-                .fastapi_dependency_names
-                .contains(&self.final_name(*first))
+            && self.is_auth_dep_name(*first)
         {
             return true;
         }
         if let Some(dep) = kwargs.get("dependency")
-            && self
-                .config
-                .fastapi_dependency_names
-                .contains(&self.final_name(*dep))
+            && self.is_auth_dep_name(*dep)
         {
             return true;
         }
@@ -859,7 +899,9 @@ impl<'a> Extractor<'a> {
                     .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
                     .collect();
                 let final_segment = name.rsplit('.').next().unwrap_or(&name);
-                if self.config.fastapi_dependency_names.contains(final_segment) {
+                if self.config.fastapi_dependency_names.contains(final_segment)
+                    || self.behavioral_auth_deps.contains(final_segment)
+                {
                     return true;
                 }
                 rest = &rest[pos + needle.len()..];
@@ -928,11 +970,10 @@ impl<'a> Extractor<'a> {
             if self.is_dep_factory(func) {
                 return self.dep_call_is_auth(node);
             }
-            return self.config.fastapi_dependency_names.contains(&callee);
+            return self.config.fastapi_dependency_names.contains(&callee)
+                || self.behavioral_auth_deps.contains(&callee);
         }
-        self.config
-            .fastapi_dependency_names
-            .contains(&self.final_name(node))
+        self.is_auth_dep_name(node)
     }
 
     // -- small node helpers -------------------------------------------------
@@ -1292,6 +1333,25 @@ mod tests {
     fn routes_of(src: &str) -> Vec<RouteInfo> {
         let parsed = parse_source("inline.py".into(), src.to_string()).expect("parse inline");
         extract_routes(&parsed)
+    }
+
+    #[test]
+    fn behavioral_auth_dependency_counts_but_get_db_does_not() {
+        let routes = routes_of(
+            "from fastapi import Depends, FastAPI, HTTPException\napp = FastAPI()\n\ndef require_login():\n    raise HTTPException(status_code=403)\n\ndef get_db():\n    return object()\n\n@app.get('/a')\ndef a(user=Depends(require_login)):\n    pass\n\n@app.get('/b')\ndef b(db=Depends(get_db)):\n    pass\n\n@app.get('/c')\ndef c(user=Depends(current_user)):\n    pass\n",
+        );
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0].auth, AuthStatus::Protected, "401/403-raising dep");
+        assert_eq!(
+            routes[1].auth,
+            AuthStatus::Unprotected,
+            "get_db must not count"
+        );
+        assert_eq!(
+            routes[2].auth,
+            AuthStatus::Protected,
+            "current_user is a default auth name"
+        );
     }
 
     #[test]

@@ -257,6 +257,15 @@ Exact-output fixture tests live in `tests/fixtures/`: `vuln_app.py` produces exa
 
 ---
 
+## Limitations
+
+- **No cross-function or cross-file taint.** Analysis is per-function: taint does not flow through helper calls, wrapper functions (e.g. a custom `execute_read(sql)`), or across modules. Route handlers that delegate to plain helper functions will be missed.
+- **No authorization or IDOR checks.** The route-auth rule reports only routes with *no visible authentication* (and only when the route changes state or reaches a database/file sink). It does not check whether an authenticated user is authorized for a specific object (IDOR/BOLA), role, or tenant — `GET /api/notes/{id}` returning any user's note is out of scope.
+- **Sink coverage is pattern-based.** Only the call patterns in `rules/*.yaml` are checked (e.g. `*.execute`, `open`/`send_file`/`FileResponse`, `requests.*`/`httpx.*`/`urlopen`); equivalent APIs under other names are missed. Sanitizers remove only the sink kinds they declare.
+- **Public auth endpoints are notes.** Login/register routes are reported as severity notes (“public auth endpoint, check rate limiting”) and never fail a scan by themselves.
+
+---
+
 ## License & Policies
 
 sast-kit is open source under the **MIT License** — see [`LICENSE`](LICENSE). Copyright (c) 2026 JOJIN JOHN.

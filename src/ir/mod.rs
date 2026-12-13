@@ -239,6 +239,18 @@ impl FunctionCfg {
             .count()
     }
 
+    /// Unknown op counts grouped by tree-sitter node kind.
+    pub fn unknown_by_kind(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for op in self.all_ops() {
+            if let Op::Unknown { node_kind, .. } = op {
+                *counts.entry(node_kind.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
     /// All ops in graph node order. Execution order within a block is the
     /// order ops appear in that block's `ops` list.
     pub fn all_ops(&self) -> Vec<&Op> {
@@ -286,6 +298,19 @@ impl LoweredModule {
             .map(FunctionCfg::unknown_count)
             .sum::<usize>()
             + self.module.unknown_count()
+    }
+
+    /// Unknown op counts grouped by tree-sitter node kind, summed over
+    /// all functions in the module plus the module CFG.
+    pub fn unknown_by_kind(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for func in self.functions.iter().chain(std::iter::once(&self.module)) {
+            for (kind, count) in func.unknown_by_kind() {
+                *counts.entry(kind).or_insert(0) += count;
+            }
+        }
+        counts
     }
 
     pub fn depth_warnings(&self) -> &[DepthWarning] {
@@ -2733,6 +2758,8 @@ mod tests {
         let func = function(&module, "f");
         assert!(func.unknown_count() >= 1);
         assert_eq!(module.unknown_ops(), func.unknown_count());
+        assert_eq!(func.unknown_by_kind().get("lambda"), Some(&1));
+        assert_eq!(module.unknown_by_kind().get("lambda"), Some(&1));
     }
 
     #[test]

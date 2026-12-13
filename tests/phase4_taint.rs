@@ -85,6 +85,33 @@ fn vuln_fixture_exactly_five_findings_exit_1() {
 }
 
 #[test]
+fn login_only_notes_exit_0() {
+    let base = temp_project("loginonly");
+    fs::write(
+        base.join("proj/app.py"),
+        "from flask import Flask\napp = Flask(__name__)\n\n@app.route('/login', methods=['POST'])\ndef login():\n    return 'ok'\n",
+    )
+    .expect("write login app");
+
+    let output = scan(&base, &shipped_rules());
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[note]"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("public auth endpoint, check rate limiting"),
+        "stdout: {stdout}"
+    );
+
+    fs::remove_dir_all(&base).expect("cleanup");
+}
+
+#[test]
 fn safe_fixture_zero_findings_exit_0() {
     let base = temp_project("safe");
     copy_fixture(&base, "safe_app.py");

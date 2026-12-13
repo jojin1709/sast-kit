@@ -20,6 +20,25 @@ sinks:
     kind: url
     arg_index: 1
     arg_name: "url"
+  - patterns: ["urllib.request.urlopen", "urlopen"]
+    kind: url
+    arg_index: 0
+    arg_name: "url"
+  - patterns:
+      - "httpx.get"
+      - "httpx.post"
+      - "httpx.put"
+      - "httpx.patch"
+      - "httpx.delete"
+      - "httpx.head"
+      - "httpx.options"
+    kind: url
+    arg_index: 0
+    arg_name: "url"
+  - patterns: ["httpx.request"]
+    kind: url
+    arg_index: 1
+    arg_name: "url"
 sanitizers:
   - pattern: "builtins.int"
     removes: [url]

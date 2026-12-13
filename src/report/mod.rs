@@ -188,8 +188,9 @@ pub fn render_finding(finding: &Finding, source: Option<&str>) -> String {
     let start_column = source
         .map(|s| char_column(s, finding.span.start_byte))
         .unwrap_or_else(|| finding.span.start_column());
+    let note_prefix = if finding.is_note { "[note] " } else { "" };
     let mut out = format!(
-        "{}:{}:{}: {}: {}\n",
+        "{note_prefix}{}:{}:{}: {}: {}\n",
         finding.span.path.display(),
         finding.span.start_line(),
         start_column,
@@ -510,7 +511,13 @@ pub fn render_sarif(
             .is_some_and(|r| r.is_route_auth());
         let mut result = serde_json::json!({
             "ruleId": finding.rule_id,
-            "level": if is_auth { "warning" } else { "error" },
+            "level": if finding.is_note {
+                "note"
+            } else if is_auth {
+                "warning"
+            } else {
+                "error"
+            },
             "message": { "text": finding.message },
             "locations": [sarif_location(&finding.span, scan_root, None, sources)],
             "partialFingerprints": {
@@ -594,6 +601,7 @@ mod tests {
             function: "h".to_string(),
             route: Some("GET /x handler h".to_string()),
             suppress_from_line: row + 2,
+            is_note: false,
         }
     }
 
@@ -704,6 +712,7 @@ mod tests {
             function: "h".to_string(),
             route: Some("GET /x handler h".to_string()),
             suppress_from_line: 1,
+            is_note: false,
         }
     }
 

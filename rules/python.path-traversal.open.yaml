@@ -5,10 +5,17 @@ description: "User-controlled data reaches a filesystem open call"
 cwe: 22
 security-severity: "6.5"
 sinks:
-  - patterns: ["open", "io.open", "os.open"]
+  - patterns: ["open", "io.open", "os.open", "flask.send_file", "send_file"]
     kind: path
     arg_index: 0
     arg_name: "file"
+  - patterns:
+      - "fastapi.responses.FileResponse"
+      - "starlette.responses.FileResponse"
+      - "FileResponse"
+    kind: path
+    arg_index: 0
+    arg_name: "path"
 sanitizers:
   - pattern: "werkzeug.utils.secure_filename"
     removes: [path]
