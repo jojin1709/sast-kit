@@ -8,7 +8,7 @@
 
 <p align="center"><em>An attack-surface and auth-aware SAST scanner for Python Flask and FastAPI apps, written in Rust.</em></p>
 
-<p align="center"><sub><strong>Status:</strong> early-stage pre-release (v0.1.1) — rules, output formats, and interfaces may change between versions.</sub></p>
+<p align="center"><sub><strong>Status:</strong> early-stage (v0.1.1) — rules, output formats, and interfaces may change between versions.</sub></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2ea043?style=flat-square" alt="License: MIT"></a>
@@ -35,7 +35,7 @@
 
 ## Run it
 
-**Option A — download a pre-release archive** from
+**Option A — download the latest release archive** from
 [Releases](https://github.com/jojin1709/sast-kit/releases/tag/v0.1.1):
 `scanner-v0.1.1-windows-x86_64.zip`,
 `scanner-v0.1.1-linux-x86_64.tar.gz`, or
