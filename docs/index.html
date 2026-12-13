@@ -213,21 +213,15 @@
 
       <div class="terminal" role="img" aria-label="Terminal showing sast-kit findings with miette snippets for a SQL injection and a missing-auth route">
         <div class="bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span>scanner scan — tests/fixtures/vuln_app.py</span></div>
-<pre><span class="dim">Findings: 5</span>
-<span class="route">route:</span> GET /run handler run_command
-<span class="dim">tests\fixtures\vuln_app.py:29:14:</span> <span class="rule">python.cmdi.subprocess</span>: tainted data reaches command sink
-  <span class="dim">taint:</span> cmd (tests\fixtures\vuln_app.py:28)
+<pre><span class="dim">$ scanner scan --path tests\fixtures\vuln_app.py --rules rules</span>
 
-    x tainted data reaches command sink
-      ,-[28:1]
-   28 | def run_command(cmd: str, user=Depends(get_current_user)):
-      : ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-      :                              `-- source: cmd
-   29 |     result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-      :              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-      :                                             <span class="sink">`-- sink</span>
-   30 |     return {"output": result.stdout}
-      `----</pre>
+  <span class="route">Route</span>   GET /run  ·  handler run_command
+  <span class="route">Source</span>  cmd  ·  vuln_app.py:28
+          ↓ taint flows into the call below
+  <span class="sink">Sink</span>    subprocess.run(..., shell=True)  ·  :29
+          <span class="rule">python.cmdi.subprocess</span>
+
+<span class="dim">  5 findings  ·  5 routes  ·  Unknown ops: 0</span></pre>
       </div>
     </div>
   </div>
