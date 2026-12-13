@@ -37,15 +37,21 @@
 - **Taint from real sources** — Handler path/query/body parameters (excluding `Depends`-injected ones) and `flask.request.*` reads are taint origins, tracked through assignments, branches, loops, `try`/`except`, `with`, f-strings, `.format`, `%`, `+`, subscripts, and unpacking to a fixed point over each function's CFG.
 - **Sink precision** — Only the SQL query argument counts for `execute` (bound parameters are safe), shell-command rules distinguish `shell=True` strings from fixed-program lists, `open()` checks only the path, and requests rules check only the URL. Sanitizers remove only the sink kinds they declare; `os.path.join` is not a sanitizer.
 - **Partial files stay in analysis** — A file with parse errors keeps its tree-sitter tree, warns with file/line/column, and counts as *partially parsed* instead of being silently skipped. Files are skipped only when unreadable or unparseable to a tree, and this is counted too.
-- **Deterministic by construction** — Parallel walking/parsing with rayon, but all output is sorted, so runs are byte-identical.
+- **Deterministic by construction** — Parallel walking/parsing with rayon, but all output is sorted with total-order tiebreakers, so identical invocations produce identical output.
 
 ---
 
 ## Example Output
 
+Real output of `scanner scan --path tests\fixtures\vuln_app.py --rules rules` on
+Windows (exit code 1):
+
+<details>
+<summary>Full terminal output (5 findings, miette snippets)</summary>
+
 ```text
-Scanned 2 Python file(s).
-Parsed successfully: 2
+Scanned 1 Python file(s).
+Parsed successfully: 1
 Partially parsed: 0
 Skipped: 0
 Unknown ops: 0
@@ -53,13 +59,97 @@ Unknown ops: 0
 Routes:
 Method   Path                         Handler                  Auth
 GET      /users/<int:user_id>         get_user                 Protected
+GET      /run                         run_command              Protected
+GET      /file                        read_file                Protected
+GET      /fetch                       fetch_url                Protected
 POST     /users                       create_user              Unprotected
 
 Findings: 5
-tests/fixtures/vuln_app.py:22:5: python.sqli.execute: tainted data reaches SQL sink
-  taint: user_id (tests/fixtures/vuln_app.py:21) → assignment (line 21) → ... → call cursor.execute (line 22)
-tests/fixtures/vuln_app.py:48:1: python.auth.missing-route-auth: POST /users handler create_user has no visible auth
+tests\fixtures\vuln_app.py:23:5: python.sqli.execute: tainted data reaches SQL sink
+  route: GET /users/<int:user_id> handler get_user
+  taint: user_id (tests\fixtures\vuln_app.py:21) -> assignment (tests\fixtures\vuln_app.py:22)
+  python.sqli.execute
+
+    x tainted data reaches SQL sink
+      ,-[21:1]
+   20 | @login_required
+   21 | def get_user(user_id):
+      : ^^^^^^^^^^^|^^^^^^^^^^
+      :            `-- source: user_id
+   22 |     query = f"SELECT id, name FROM users WHERE id = {user_id}"
+   23 |     cursor.execute(query)
+      :     ^^^^^^^^^^|^^^^^^^^^^
+      :               `-- sink
+   24 |     return {"id": user_id}
+      `----
+tests\fixtures\vuln_app.py:29:14: python.cmdi.subprocess: tainted data reaches command sink
+  route: GET /run handler run_command
+  taint: cmd (tests\fixtures\vuln_app.py:28)
+  python.cmdi.subprocess
+
+    x tainted data reaches command sink
+      ,-[28:1]
+   27 | @fastapi_app.get("/run")
+   28 | def run_command(cmd: str, user=Depends(get_current_user)):
+      : ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+      :                              `-- source: cmd
+   29 |     result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+      :              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+      :                                             `-- sink
+   30 |     return {"output": result.stdout}
+      `----
+tests\fixtures\vuln_app.py:37:10: python.path-traversal.open: tainted data reaches file path sink
+  route: GET /file handler read_file
+  taint: request.args (tests\fixtures\vuln_app.py:35) -> assignment (tests\fixtures\vuln_app.py:36)
+  python.path-traversal.open
+
+    x tainted data reaches file path sink
+      ,-[36:5]
+   35 | def read_file():
+   36 |     path = request.args["id"]
+      :     ^^|^
+      :       `-- source: request.args
+   37 |     with open(path) as fh:
+      :          ^^^^^|^^^^
+      :               `-- sink
+   38 |         return {"content": fh.read()}
+      `----
+tests\fixtures\vuln_app.py:43:16: python.ssrf.requests: tainted data reaches URL sink
+  route: GET /fetch handler fetch_url
+  taint: url (tests\fixtures\vuln_app.py:42)
+  python.ssrf.requests
+
+    x tainted data reaches URL sink
+      ,-[42:1]
+   41 | @fastapi_app.get("/fetch")
+   42 | def fetch_url(url: str, user=Depends(get_current_user)):
+      : ^^^^^^^^^^^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^^^^^^^^^^
+      :                             `-- source: url
+   43 |     response = requests.get(url)
+      :                ^^^^^^^^|^^^^^^^^
+      :                        `-- sink
+   44 |     return {"status": response.status_code}
+      `----
+tests\fixtures\vuln_app.py:48:1: python.auth.missing-route-auth: POST /users handler create_user has no visible auth
+  route: POST /users handler create_user
+  python.auth.missing-route-auth
+
+    ! POST /users handler create_user has no visible auth
+      ,-[48:1]
+   47 | @app.route("/users", methods=["POST"])
+   48 | def create_user():
+      : ^^^^^^^^^|^^^^^^^^
+      :          `-- sink
+   49 |     data = request.get_json()
+      `----
 ```
+
+</details>
+
+With `--format sarif`, the same findings are emitted as SARIF 2.1.0:
+taint findings carry `codeFlows` (source→sink; route-auth findings do
+not), rule metadata comes from each rule's `cwe`/`security-severity`
+YAML fields, and `partialFingerprints` are line-number independent.
 
 Suppress a finding with a comment on the same or preceding line:
 
@@ -89,7 +179,8 @@ flowchart LR
 | `src/parser/` | `.gitignore`-respecting `.py` walk, parallel tree-sitter parsing, partial-parse warnings. |
 | `src/ir/` | Python → IR (`Assign`, `Call`, `Load`, `Store`, `Return`, `Unknown`) over petgraph CFGs, with spans and import-alias resolution. |
 | `src/analysis/` | Route/auth extraction, the taint engine, sink/sanitizer rules, and `sast-ignore` suppression. |
-| `src/cli.rs` | `scanner scan` command, terminal/SARIF output selection, exit codes. |
+| `src/cli.rs` | `scanner scan` command and exit codes. |
+| `src/report/` | Terminal traces with miette snippets and SARIF 2.1.0 (`codeFlows`, fingerprints). |
 
 ---
 
@@ -112,6 +203,8 @@ schema: 1
 id: python.sqli.execute
 type: taint
 description: "User-controlled data reaches a SQL execute call"
+cwe: 89
+security-severity: "8.6"
 sinks:
   - patterns: ["*.execute"]
     kind: sql
@@ -136,7 +229,10 @@ cargo build --release
 ./target/release/scanner scan --path <DIR> --rules rules --format sarif --output report.sarif
 ```
 
-Exit codes: `0` = no findings, `1` = findings, `2` = scanner error.
+Exit codes: `0` = no findings, `1` = findings, `2` = scanner error
+(on Windows the binary is `target\release\scanner.exe`). An empty
+`--rules` directory (no `.yaml`/`.yml` files) is a scanner error —
+never a clean scan.
 
 ---
 
@@ -157,7 +253,7 @@ Exact-output fixture tests live in `tests/fixtures/`: `vuln_app.py` produces exa
 | 2 | IR lowering + per-function CFGs | ✅ |
 | 3 | Routes and auth extraction | ✅ |
 | 4 | Taint engine, rules, `sast-ignore` | ✅ |
-| 5 | Terminal traces (miette) + SARIF 2.1.0 | 🚧 |
+| 5 | Terminal traces (miette) + SARIF 2.1.0 | ✅ |
 
 ---
 

@@ -1,0 +1,6 @@
+schema: 1
+id: python.auth.missing-route-auth
+type: route-auth
+description: "State-changing or data-accessing route has no visible auth"
+cwe: 862
+security-severity: "5.3"

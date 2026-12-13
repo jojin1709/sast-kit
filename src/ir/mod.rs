@@ -825,8 +825,61 @@ impl<'a> Lowerer<'a> {
                     None => self.add_unknown(node, builder),
                 }
             }
+            "match_statement" => self.lower_match(node, builder),
             _ => self.add_unknown(node, builder),
         }
+    }
+
+    /// `match subject:` with each case as a may-match branch block, so
+    /// calls and assignments inside cases lower normally.
+    fn lower_match<'t>(&mut self, node: Node<'t>, builder: &mut Builder<'t>) {
+        let (Some(subject), Some(body)) = (
+            node.child_by_field_name("subject"),
+            node.child_by_field_name("body"),
+        ) else {
+            self.add_unknown(node, builder);
+            return;
+        };
+        let subject_value = self.lower_expr(subject, builder);
+        let pre = builder.current;
+        let merge = builder.new_block();
+        let cases: Vec<Node<'_>> = children_by_field(body, "alternative")
+            .into_iter()
+            .filter(|child| child.kind() == "case_clause")
+            .collect();
+        if cases.is_empty() {
+            self.add_unknown(node, builder);
+            builder.switch_to(merge);
+            return;
+        }
+        for case in cases {
+            let case_block = builder.new_block();
+            builder.add_edge(pre, case_block, Edge::Next);
+            builder.switch_to(case_block);
+            // Pattern bindings (`case int() as n`) load from the subject.
+            for bound in pattern_binding_names(case, self.source) {
+                let span = self.span(case);
+                builder.add_op(Op::Load {
+                    target: bound,
+                    source: subject_value.clone(),
+                    span,
+                });
+            }
+            if let Some(guard) = case.child_by_field_name("guard")
+                && let Some(cond) = guard.named_child(0)
+            {
+                let _ = self.lower_expr(cond, builder);
+            }
+            match case.child_by_field_name("consequence") {
+                Some(consequence) => self.lower_statements(consequence, builder),
+                None => self.add_unknown(case, builder),
+            }
+            if !builder.terminated {
+                let fallthrough = builder.current;
+                builder.add_edge(fallthrough, merge, Edge::Next);
+            }
+        }
+        builder.switch_to(merge);
     }
 
     fn lower_expression_statement(&mut self, expr: Node<'_>, builder: &mut Builder<'_>) {
@@ -1645,8 +1698,141 @@ impl<'a> Lowerer<'a> {
                 }
                 Value::Dictionary(pairs)
             }
+            "conditional_expression" => self.lower_conditional(node, builder),
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => self.lower_comprehension(node, builder),
             _ => self.unknown_value(node, builder),
         }
+    }
+
+    /// `a if cond else b` as CFG branches assigning a shared result temp,
+    /// so calls in either arm become real Call ops.
+    fn lower_conditional(&mut self, node: Node<'_>, builder: &mut Builder<'_>) -> Value {
+        let parts = named_children(node);
+        if parts.len() != 3 {
+            return self.unknown_value(node, builder);
+        }
+        let (consequence, condition, alternative) = (parts[0], parts[1], parts[2]);
+        let _ = self.lower_expr(condition, builder);
+        let result_temp = self.new_temp();
+        let span = self.span(node);
+        let pre = builder.current;
+        let true_block = builder.new_block();
+        let false_block = builder.new_block();
+        let merge = builder.new_block();
+        builder.add_edge(pre, true_block, Edge::True);
+        builder.add_edge(pre, false_block, Edge::False);
+
+        builder.switch_to(true_block);
+        let true_value = self.lower_expr(consequence, builder);
+        builder.add_op(Op::Assign {
+            target: result_temp.clone(),
+            value: true_value,
+            span: span.clone(),
+        });
+        if !builder.terminated {
+            let fallthrough = builder.current;
+            builder.add_edge(fallthrough, merge, Edge::Next);
+        }
+
+        builder.switch_to(false_block);
+        let false_value = self.lower_expr(alternative, builder);
+        builder.add_op(Op::Assign {
+            target: result_temp.clone(),
+            value: false_value,
+            span,
+        });
+        if !builder.terminated {
+            let fallthrough = builder.current;
+            builder.add_edge(fallthrough, merge, Edge::Next);
+        }
+        builder.switch_to(merge);
+        Value::Variable(result_temp)
+    }
+
+    /// Comprehensions as a loop header/body: iterables bind their targets
+    /// in the header, conditions and the body expression lower in the body
+    /// block (so calls/sanitizers inside are real ops), and the result
+    /// temp takes the body value after the loop.
+    fn lower_comprehension(&mut self, node: Node<'_>, builder: &mut Builder<'_>) -> Value {
+        let Some(body) = node.child_by_field_name("body") else {
+            return self.unknown_value(node, builder);
+        };
+        let clauses = named_children(node);
+        let first_for = clauses.iter().find(|child| child.kind() == "for_in_clause");
+        let Some(first_for) = first_for.copied() else {
+            return self.unknown_value(node, builder);
+        };
+        let Some(iterable_node) = first_for.child_by_field_name("right") else {
+            return self.unknown_value(node, builder);
+        };
+        let iterable = self.lower_expr(iterable_node, builder);
+
+        let pre = builder.current;
+        let header = builder.new_block();
+        let body_block = builder.new_block();
+        let exit = builder.new_block();
+        builder.add_edge(pre, header, Edge::Next);
+        builder.switch_to(header);
+        if let Some(left) = first_for.child_by_field_name("left") {
+            self.assign_target(left, iterable, TargetMode::Load, builder);
+        }
+        builder.add_edge(header, body_block, Edge::LoopBody);
+        builder.add_edge(header, exit, Edge::LoopExit);
+
+        builder.switch_to(body_block);
+        for clause in &clauses {
+            if clause.id() == first_for.id() {
+                continue;
+            }
+            match clause.kind() {
+                "for_in_clause" => {
+                    if let Some(right) = clause.child_by_field_name("right") {
+                        let value = self.lower_expr(right, builder);
+                        if let Some(left) = clause.child_by_field_name("left") {
+                            self.assign_target(left, value, TargetMode::Load, builder);
+                        }
+                    }
+                }
+                "if_clause" => {
+                    if let Some(cond) = clause.named_child(0) {
+                        let _ = self.lower_expr(cond, builder);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body_value = if body.kind() == "pair" {
+            if let Some(key) = body.child_by_field_name("key") {
+                let _ = self.lower_expr(key, builder);
+            }
+            body.child_by_field_name("value")
+                .map(|value| self.lower_expr(value, builder))
+                .unwrap_or_else(|| Value::Constant(String::new()))
+        } else {
+            self.lower_expr(body, builder)
+        };
+        let elem_temp = self.new_temp();
+        let span = self.span(node);
+        builder.add_op(Op::Assign {
+            target: elem_temp.clone(),
+            value: body_value,
+            span: span.clone(),
+        });
+        if !builder.terminated {
+            let fallthrough = builder.current;
+            builder.add_edge(fallthrough, header, Edge::LoopBack);
+        }
+        builder.switch_to(exit);
+        let result_temp = self.new_temp();
+        builder.add_op(Op::Assign {
+            target: result_temp.clone(),
+            value: Value::Variable(elem_temp),
+            span,
+        });
+        Value::Variable(result_temp)
     }
 
     /// Lower every interpolation inside an f-string format specifier,
@@ -1752,11 +1938,13 @@ impl<'a> Lowerer<'a> {
                         .map(|object| self.lower_expr(object, builder));
                     (dotted, receiver.map(Box::new))
                 } else if let Some(object) = func.child_by_field_name("object") {
-                    // Computed receiver, e.g. `("x" + q).upper()`: the
-                    // callee is just the attribute name; the receiver
-                    // value carries the object expression.
+                    // Computed receiver, e.g. `("x" + q).upper()` or
+                    // `get_cursor().execute(q)`: mark the callee as
+                    // computed so bare-name patterns (sanitizers like
+                    // `builtins.int`) cannot overmatch it, while
+                    // `*.execute`-style patterns still can.
                     let receiver = self.lower_expr(object, builder);
-                    (attr_name, Some(Box::new(receiver)))
+                    (format!("<computed>.{attr_name}"), Some(Box::new(receiver)))
                 } else {
                     (attr_name, None)
                 }
@@ -1945,6 +2133,44 @@ fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
         .filter_map(|index| u32::try_from(index).ok())
         .filter_map(|index| node.named_child(index))
         .collect()
+}
+
+/// Names bound by `as` patterns inside a match case pattern.
+fn pattern_binding_names(case: Node<'_>, source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut stack: Vec<(Node<'_>, usize)> = vec![(case, 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            break;
+        }
+        if node.kind() == "as_pattern" {
+            // Match patterns bind via a trailing identifier child; other
+            // as_patterns use an `alias:` field holding a target node.
+            let target = node
+                .child_by_field_name("alias")
+                .map(|alias| alias.named_child(0).unwrap_or(alias))
+                .or_else(|| {
+                    named_children(node)
+                        .last()
+                        .filter(|child| child.kind() == "identifier")
+                        .copied()
+                });
+            let Some(target) = target else {
+                continue;
+            };
+            let name = target
+                .utf8_text(source.as_bytes())
+                .unwrap_or_default()
+                .to_string();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        for child in named_children(node).into_iter().rev() {
+            stack.push((child, depth + 1));
+        }
+    }
+    names
 }
 
 fn block_child(node: Node<'_>) -> Option<Node<'_>> {
@@ -2503,7 +2729,7 @@ mod tests {
 
     #[test]
     fn unhandled_constructs_become_counted_unknown_ops() {
-        let module = lower("def f(a, b):\n    x = a if b else 0\n    return x\n");
+        let module = lower("def f(a, b):\n    x = lambda v: v + a\n    return x\n");
         let func = function(&module, "f");
         assert!(func.unknown_count() >= 1);
         assert_eq!(module.unknown_ops(), func.unknown_count());
@@ -2720,7 +2946,7 @@ mod tests {
                 callee,
                 receiver: Some(receiver),
                 ..
-            } if callee == "upper" && matches!(**receiver, Value::Concat { .. })
+            } if callee == "<computed>.upper" && matches!(**receiver, Value::Concat { .. })
         )));
     }
 
@@ -2781,11 +3007,56 @@ mod tests {
 
     #[test]
     fn unknown_value_records_writes_inside_it() {
-        let module = lower("def f(q, c):\n    x = (y := q) if c else 0\n    return x\n");
+        let module = lower("def f(q, c):\n    x = lambda: (y := q)\n    return x\n");
         let func = function(&module, "f");
         assert!(ops(func).iter().any(|op| matches!(
             op,
             Op::Unknown { writes, .. } if writes.iter().any(|w| w == "y")
+        )));
+    }
+
+    #[test]
+    fn conditional_expression_branches_lower_calls() {
+        let module = lower("def f(q):\n    x = cursor.execute(q) if q else None\n    return x\n");
+        let func = function(&module, "f");
+        assert!(ops(func).iter().any(|op| matches!(
+            op,
+            Op::Call { callee, .. } if callee == "cursor.execute"
+        )));
+        assert!(has_edge(func, Edge::True));
+        assert!(has_edge(func, Edge::False));
+    }
+
+    #[test]
+    fn comprehension_body_calls_lower() {
+        let module = lower(
+            "def f(q, items):\n    vals = [int(v) for v in items]\n    hits = [cursor.execute(q) for _ in range(1)]\n    return vals\n",
+        );
+        let func = function(&module, "f");
+        assert!(ops(func).iter().any(|op| matches!(
+            op,
+            Op::Call { callee, .. } if callee == "cursor.execute"
+        )));
+        assert!(ops(func).iter().any(|op| matches!(
+            op,
+            Op::Call { callee, .. } if callee == "int"
+        )));
+        assert!(has_edge(func, Edge::LoopBack));
+    }
+
+    #[test]
+    fn match_case_bodies_lower() {
+        let module = lower(
+            "def f(q):\n    match q:\n        case int() as n if n > 0:\n            cursor.execute(q)\n        case _:\n            pass\n    return q\n",
+        );
+        let func = function(&module, "f");
+        assert!(ops(func).iter().any(|op| matches!(
+            op,
+            Op::Call { callee, .. } if callee == "cursor.execute"
+        )));
+        assert!(ops(func).iter().any(|op| matches!(
+            op,
+            Op::Load { target, .. } if target == "n"
         )));
     }
 

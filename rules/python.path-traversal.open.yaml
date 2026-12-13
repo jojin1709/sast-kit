@@ -1,0 +1,18 @@
+schema: 1
+id: python.path-traversal.open
+type: taint
+description: "User-controlled data reaches a filesystem open call"
+cwe: 22
+security-severity: "6.5"
+sinks:
+  - patterns: ["open", "io.open", "os.open"]
+    kind: path
+    arg_index: 0
+    arg_name: "file"
+sanitizers:
+  - pattern: "werkzeug.utils.secure_filename"
+    removes: [path]
+  - pattern: "builtins.int"
+    removes: [path]
+  - pattern: "builtins.float"
+    removes: [path]

@@ -1,0 +1,16 @@
+schema: 1
+id: python.sqli.execute
+type: taint
+description: "User-controlled data reaches a SQL execute call"
+cwe: 89
+security-severity: "8.6"
+sinks:
+  - patterns: ["*.execute"]
+    kind: sql
+    arg_index: 0
+    arg_name: "query"
+sanitizers:
+  - pattern: "builtins.int"
+    removes: [sql]
+  - pattern: "builtins.float"
+    removes: [sql]

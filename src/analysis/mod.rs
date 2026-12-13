@@ -5,6 +5,9 @@
 //! `APIRouter(prefix=)` prefixes, and classifies each route as
 //! `Protected`, `Unprotected`, or `Unknown` from visible auth evidence.
 
+pub mod rules;
+pub mod taint;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
@@ -88,6 +91,10 @@ pub struct RouteInfo {
     pub sources: Vec<String>,
     /// Span of the handler definition.
     pub span: Span,
+    /// 1-based line of the first decorator above the handler (or of the
+    /// definition itself when undecorated). Used so a `# sast-ignore:`
+    /// above the decorator block can suppress route-auth findings.
+    pub decorator_line: usize,
 }
 
 impl RouteInfo {
@@ -562,6 +569,11 @@ impl<'a> Extractor<'a> {
 
         let sources = self.handler_sources(definition, classes);
         let span = self.span(definition);
+        let decorator_line = decorator_nodes
+            .iter()
+            .map(|dec| dec.start_position().row + 1)
+            .min()
+            .unwrap_or_else(|| span.start_line());
 
         for info in &route_infos {
             let Some(call) = info.call else { continue };
@@ -592,6 +604,7 @@ impl<'a> Extractor<'a> {
                     auth,
                     sources: sources.clone(),
                     span: span.clone(),
+                    decorator_line,
                 });
             }
         }

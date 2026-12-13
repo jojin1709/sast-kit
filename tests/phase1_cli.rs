@@ -14,6 +14,11 @@ fn temp_project(name: &str) -> PathBuf {
     ));
     fs::create_dir_all(base.join("proj/sub")).expect("create proj");
     fs::create_dir_all(base.join("rules")).expect("create rules");
+    fs::write(
+        base.join("rules/test.yaml"),
+        "schema: 1\nid: python.sqli.execute\ntype: taint\ndescription: \"test rule\"\nsinks:\n  - patterns: [\"*.execute\"]\n    kind: sql\n    arg_index: 0\n",
+    )
+    .expect("write test rule");
     base
 }
 
@@ -85,7 +90,7 @@ fn scan_without_parse_errors_exits_zero() {
     let base = temp_project("clean");
     fs::write(
         base.join("proj/good.py"),
-        "def f(a, b):\n    x = a if b else 0\n    return x\n",
+        "def f(a, b):\n    x = lambda v: v + a\n    return x\n",
     )
     .expect("write good");
 
@@ -95,7 +100,7 @@ fn scan_without_parse_errors_exits_zero() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Partially parsed: 0"), "stdout: {stdout}");
     assert!(stdout.contains("Skipped: 0"), "stdout: {stdout}");
-    // The conditional expression is unhandled and counted as Unknown.
+    // The lambda body is unhandled and counted as Unknown.
     assert!(stdout.contains("Unknown ops: 1"), "stdout: {stdout}");
 
     fs::remove_dir_all(&base).expect("cleanup");

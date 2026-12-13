@@ -1,10 +1,14 @@
 //! Command-line interface: `scanner scan --path <DIR> --rules <DIR> ...`
 
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::analysis::rules::load_rules;
+use crate::analysis::taint::{Finding, analyze_module};
 use crate::analysis::{AuthConfig, RouteInfo, extract_routes_full};
 use crate::ir::lower_module;
 use crate::parser::{ParseReport, collect_python_files, parse_files};
@@ -69,9 +73,14 @@ fn scan(args: ScanArgs) -> Result<u8> {
             args.rules.display()
         );
     }
+    // Invalid rules are a scanner error (exit 2 via main), named by file.
+    let rules = load_rules(&args.rules)?;
 
     let files = collect_python_files(&args.path)
         .with_context(|| format!("failed to collect files under {}", args.path.display()))?;
+    if files.is_empty() {
+        bail!("no Python files found under {}", args.path.display());
+    }
     let report = parse_files(&files);
 
     for file in &report.parsed {
@@ -94,7 +103,10 @@ fn scan(args: ScanArgs) -> Result<u8> {
 
     let mut unknown_ops: usize = 0;
     let mut routes: Vec<RouteInfo> = Vec::new();
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut sources: HashMap<PathBuf, String> = HashMap::new();
     for file in &report.parsed {
+        sources.insert(file.path().to_path_buf(), file.source().to_string());
         let lowered = lower_module(file);
         for warning in lowered.depth_warnings() {
             eprintln!(
@@ -118,6 +130,7 @@ fn scan(args: ScanArgs) -> Result<u8> {
             );
         }
         routes.extend(extraction.routes);
+        findings.extend(analyze_module(file, &rules));
     }
     routes.sort_by(|a, b| {
         a.span
@@ -128,8 +141,10 @@ fn scan(args: ScanArgs) -> Result<u8> {
     });
 
     let output = match args.format {
-        Format::Terminal => render_terminal(&files, &report, unknown_ops, &routes),
-        Format::Sarif => render_sarif()?,
+        Format::Terminal => {
+            render_terminal(&files, &report, unknown_ops, &routes, &findings, &sources)
+        }
+        Format::Sarif => crate::report::render_sarif(&findings, &rules, &args.path, &sources)?,
     };
 
     match &args.output {
@@ -137,13 +152,22 @@ fn scan(args: ScanArgs) -> Result<u8> {
             std::fs::write(path, &output)
                 .with_context(|| format!("failed to write {}", path.display()))?;
         }
-        None => print!("{output}"),
+        None => {
+            let mut stdout = std::io::stdout().lock();
+            write!(stdout, "{output}").context("failed to write to stdout")?;
+        }
     }
 
-    // Phase 1 has no findings engine yet, so a completed scan exits 0.
-    // Partially parsed files warn above and stay in the analysis set;
-    // skipped files are counted in the summary.
-    Ok(0)
+    // Partially parsed files warn above and stay in the analysis set.
+    // Skipped files (unreadable / no tree) make the scan a scanner
+    // error rather than a clean-looking result.
+    if !report.skipped.is_empty() {
+        bail!(
+            "{} file(s) skipped; scan is incomplete (see warnings above)",
+            report.skipped.len()
+        );
+    }
+    Ok(if findings.is_empty() { 0 } else { 1 })
 }
 
 fn render_terminal(
@@ -151,6 +175,8 @@ fn render_terminal(
     report: &ParseReport,
     unknown_ops: usize,
     routes: &[RouteInfo],
+    findings: &[Finding],
+    sources: &HashMap<PathBuf, String>,
 ) -> String {
     let mut out = format!(
         "Scanned {} Python file(s).\nParsed successfully: {}\nPartially parsed: {}\nSkipped: {}\nUnknown ops: {}\n",
@@ -173,29 +199,12 @@ fn render_terminal(
             ));
         }
     }
+    out.push_str(&format!("\nFindings: {}\n", findings.len()));
+    for finding in findings {
+        let source = sources.get(&finding.span.path).map(String::as_str);
+        out.push_str(&crate::report::render_finding(finding, source));
+    }
     out
-}
-
-/// Minimal SARIF 2.1.0 document for the current (empty) findings set.
-/// Full findings/code-flow output arrives with the taint engine.
-fn render_sarif() -> Result<String> {
-    let document = serde_json::json!({
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "scanner",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "rules": []
-                }
-            },
-            "results": []
-        }]
-    });
-    let mut text = serde_json::to_string_pretty(&document)?;
-    text.push('\n');
-    Ok(text)
 }
 
 #[cfg(test)]
@@ -206,7 +215,7 @@ mod tests {
     fn terminal_render_counts_files() {
         let report = ParseReport::default();
         let files = vec![PathBuf::from("a.py"), PathBuf::from("b.py")];
-        let text = render_terminal(&files, &report, 3, &[]);
+        let text = render_terminal(&files, &report, 3, &[], &[], &HashMap::new());
         assert!(text.contains("Scanned 2 Python file(s)."));
         assert!(text.contains("Parsed successfully: 0"));
         assert!(text.contains("Partially parsed: 0"));
@@ -234,8 +243,9 @@ mod tests {
                 end_row: 0,
                 end_column: 1,
             },
+            decorator_line: 1,
         }];
-        let text = render_terminal(&files, &report, 0, &routes);
+        let text = render_terminal(&files, &report, 0, &routes, &[], &HashMap::new());
         assert!(text.contains("Routes:"));
         assert!(text.contains("Method"));
         assert!(text.contains("POST"));
@@ -246,7 +256,9 @@ mod tests {
 
     #[test]
     fn sarif_render_is_valid_2_1_0_shape() {
-        let text = render_sarif().expect("sarif should render");
+        let text =
+            crate::report::render_sarif(&[], &[], std::path::Path::new("."), &HashMap::new())
+                .expect("sarif should render");
         let value: serde_json::Value =
             serde_json::from_str(&text).expect("sarif should be valid json");
         assert_eq!(value["version"], "2.1.0");

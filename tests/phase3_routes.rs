@@ -13,18 +13,20 @@ fn scan_prints_route_table_for_both_fixtures() {
     fs::create_dir_all(base.join("rules")).expect("create rules dir");
 
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let shipped_rules = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules");
     let output = Command::new(env!("CARGO_BIN_EXE_scanner"))
         .arg("scan")
         .arg("--path")
         .arg(&fixtures)
         .arg("--rules")
-        .arg(base.join("rules"))
+        .arg(&shipped_rules)
         .output()
         .expect("run scanner");
 
+    // Findings exist (vuln_app.py), so the scan exits 1.
     assert_eq!(
         output.status.code(),
-        Some(0),
+        Some(1),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );

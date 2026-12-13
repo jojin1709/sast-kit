@@ -1,0 +1,21 @@
+schema: 1
+id: python.cmdi.subprocess
+type: taint
+description: "User-controlled data reaches an operating-system command"
+cwe: 78
+security-severity: "8.6"
+sinks:
+  - patterns: ["subprocess.run", "subprocess.call", "subprocess.Popen"]
+    kind: command
+    arg_index: 0
+    arg_name: "args"
+    require_shell_true: true
+  - patterns: ["os.system", "os.popen"]
+    kind: command
+    arg_index: 0
+    require_shell_true: false
+sanitizers:
+  - pattern: "builtins.int"
+    removes: [command]
+  - pattern: "builtins.float"
+    removes: [command]

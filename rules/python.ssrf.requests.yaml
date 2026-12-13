@@ -1,0 +1,27 @@
+schema: 1
+id: python.ssrf.requests
+type: taint
+description: "User-controlled data reaches an outbound HTTP request URL"
+cwe: 918
+security-severity: "7.5"
+sinks:
+  - patterns:
+      - "requests.get"
+      - "requests.post"
+      - "requests.put"
+      - "requests.patch"
+      - "requests.delete"
+      - "requests.head"
+      - "requests.options"
+    kind: url
+    arg_index: 0
+    arg_name: "url"
+  - patterns: ["requests.request"]
+    kind: url
+    arg_index: 1
+    arg_name: "url"
+sanitizers:
+  - pattern: "builtins.int"
+    removes: [url]
+  - pattern: "builtins.float"
+    removes: [url]
