@@ -35,7 +35,28 @@
 
 ## Run it
 
-**Build from source** (you need a stable Rust toolchain and a C compiler — see [Quick Start](#quick-start)):
+**Option A — download a pre-release archive** from
+[Releases](https://github.com/jojin1709/sast-kit/releases/tag/v0.1.1):
+`scanner-v0.1.1-windows-x86_64.zip`,
+`scanner-v0.1.1-linux-x86_64.tar.gz`, or
+`scanner-v0.1.1-macos-arm64.tar.gz`. Each archive contains the binary,
+`rules/`, `README.md`, and `LICENSE`.
+
+```powershell
+# Windows (PowerShell)
+Invoke-WebRequest https://github.com/jojin1709/sast-kit/releases/download/v0.1.1/scanner-v0.1.1-windows-x86_64.zip -OutFile scanner.zip
+Expand-Archive scanner.zip -DestinationPath sast-kit-v0.1.1
+.\sast-kit-v0.1.1\scanner.exe scan --path C:\path\to\your\app --rules .\sast-kit-v0.1.1\rules
+```
+
+```sh
+# Linux/macOS (use the macos-arm64 archive name on macOS)
+curl -LO https://github.com/jojin1709/sast-kit/releases/download/v0.1.1/scanner-v0.1.1-linux-x86_64.tar.gz
+tar -xzf scanner-v0.1.1-linux-x86_64.tar.gz
+./scanner scan --path /path/to/your/app --rules rules
+```
+
+**Option B — build from source** (you need a stable Rust toolchain and a C compiler — see [Quick Start](#quick-start)):
 
 ```sh
 git clone https://github.com/jojin1709/sast-kit.git
