@@ -220,3 +220,80 @@ fn terminal_output_has_route_taint_and_snippet() {
 
     fs::remove_dir_all(&base).expect("cleanup");
 }
+
+#[test]
+fn fingerprints_differ_for_same_code_in_different_subdirs() {
+    let base = temp_project("subdirfps");
+    let code = "from flask import Flask\nfrom flask_login import login_required\napp = Flask(__name__)\n\n@app.route('/x')\n@login_required\ndef h(q):\n    cursor.execute(q)\n    return q\n";
+    fs::create_dir_all(base.join("proj/a")).expect("create a");
+    fs::create_dir_all(base.join("proj/b")).expect("create b");
+    fs::write(base.join("proj/a/app.py"), code).expect("write a/app.py");
+    fs::write(base.join("proj/b/app.py"), code).expect("write b/app.py");
+
+    let (exit_code, value) = scan_sarif(&base);
+    assert_eq!(exit_code, 1);
+
+    let results = value["runs"][0]["results"].as_array().expect("results");
+    let sqli: Vec<&serde_json::Value> = results
+        .iter()
+        .filter(|r| r["ruleId"] == "python.sqli.execute")
+        .collect();
+    assert_eq!(sqli.len(), 2, "value: {value}");
+    let uris: Vec<&str> = sqli
+        .iter()
+        .map(|r| {
+            r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                .as_str()
+                .expect("uri")
+        })
+        .collect();
+    assert!(uris.contains(&"a/app.py"), "uris: {uris:?}");
+    assert!(uris.contains(&"b/app.py"), "uris: {uris:?}");
+    let fps: Vec<&str> = sqli
+        .iter()
+        .map(|r| {
+            r["partialFingerprints"]["scanner/v1"]
+                .as_str()
+                .expect("fingerprint")
+        })
+        .collect();
+    assert_ne!(fps[0], fps[1], "a/app.py and b/app.py must differ: {fps:?}");
+
+    fs::remove_dir_all(&base).expect("cleanup");
+}
+
+#[test]
+fn skipped_file_still_reports_findings_and_exits_2() {
+    let base = temp_project("skippedplusvuln");
+    fs::write(
+        base.join("proj/vuln.py"),
+        "from flask import Flask\nfrom flask_login import login_required\napp = Flask(__name__)\n\n@app.route('/x')\n@login_required\ndef h(q):\n    cursor.execute(q)\n    return q\n",
+    )
+    .expect("write vuln");
+    // Invalid UTF-8: read fails, so this file is skipped (not partial).
+    fs::write(base.join("proj/bad.py"), [0xff, 0xfe, 0x00, 0x90]).expect("write bad bytes");
+
+    // Terminal: findings still printed, exit stays 2.
+    let output = Command::new(env!("CARGO_BIN_EXE_scanner"))
+        .arg("scan")
+        .arg("--path")
+        .arg(base.join("proj"))
+        .arg("--rules")
+        .arg(shipped_rules())
+        .output()
+        .expect("run scanner");
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Skipped: 1"), "stdout: {stdout}");
+    assert!(stdout.contains("Findings: 1"), "stdout: {stdout}");
+    assert!(stdout.contains("python.sqli.execute"), "stdout: {stdout}");
+
+    // SARIF: still written with the finding, exit stays 2.
+    let (exit_code, value) = scan_sarif(&base);
+    assert_eq!(exit_code, 2);
+    let results = value["runs"][0]["results"].as_array().expect("results");
+    assert_eq!(results.len(), 1, "value: {value}");
+    assert_eq!(results[0]["ruleId"], "python.sqli.execute");
+
+    fs::remove_dir_all(&base).expect("cleanup");
+}

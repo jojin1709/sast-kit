@@ -292,7 +292,7 @@ fn normalized_sink_code(finding: &Finding, sources: &HashMap<PathBuf, String>) -
     String::new()
 }
 
-/// FNV-1a 64-bit fingerprint over rule id, file name, handler function,
+/// FNV-1a 64-bit fingerprint over rule id, scan-root-relative URI, handler function,
 /// origin, route, normalized sink code, and an occurrence index among
 /// otherwise-identical findings. Line numbers are excluded, so moving
 /// code within a file keeps the same fingerprint.
@@ -474,17 +474,12 @@ pub fn render_sarif(
         })
         .collect();
 
-    // Fingerprints use the file name (not the scan-root-relative URI) so
-    // scanning a directory vs a single file yields the same fingerprint.
+    // Fingerprints use the scan-root-relative URI (percent-encoded), so
+    // identical code in `a/app.py` and `b/app.py` fingerprints differently.
     let mut fingerprints: Vec<String> = Vec::with_capacity(sorted.len());
     let mut occurrence_counts: HashMap<String, usize> = HashMap::new();
     for finding in &sorted {
-        let base_name = finding
-            .span
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let rel_uri = relative_uri(&finding.span.path, scan_root);
         let origin = finding
             .taint
             .as_ref()
@@ -493,7 +488,7 @@ pub fn render_sarif(
         let base_key = format!(
             "{}|{}|{}|{}|{}|{}",
             finding.rule_id,
-            base_name,
+            rel_uri,
             finding.function,
             origin,
             finding.route.as_deref().unwrap_or(""),
@@ -504,7 +499,7 @@ pub fn render_sarif(
             .and_modify(|n| *n += 1)
             .or_insert(0);
         let occurrence = *occurrence;
-        fingerprints.push(fingerprint(finding, &base_name, sources, occurrence));
+        fingerprints.push(fingerprint(finding, &rel_uri, sources, occurrence));
     }
 
     let mut results: Vec<serde_json::Value> = Vec::new();
