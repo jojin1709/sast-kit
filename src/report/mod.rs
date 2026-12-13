@@ -1,68 +1,18 @@
-//! Phase 5 reports: terminal traces with miette snippets and SARIF 2.1.0.
+//! Phase 5 reports: clean terminal traces and SARIF 2.1.0.
+//!
+//! Terminal snippets intentionally do NOT use compiler-style diagnostic
+//! rendering (no carets/box-drawing): findings read as a short
+//! Route -> Source -> Propagation -> Sink summary with the relevant
+//! source lines marked `\u2190 source` / `\u2190 sink`.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use miette::{Diagnostic, GraphicalReportHandler, LabeledSpan, Severity, SourceSpan};
 
 use crate::analysis::rules::Rule;
 use crate::analysis::taint::Finding;
 use crate::ir::Span;
-
-#[derive(Debug)]
-struct SnippetDiagnostic {
-    message: String,
-    code: String,
-    severity: Severity,
-    source: String,
-    labels: Vec<LabeledSpan>,
-}
-
-impl fmt::Display for SnippetDiagnostic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.message)
-    }
-}
-
-impl std::error::Error for SnippetDiagnostic {}
-
-impl Diagnostic for SnippetDiagnostic {
-    fn code<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
-        Some(Box::new(self.code.clone()))
-    }
-
-    fn severity(&self) -> Option<Severity> {
-        Some(self.severity)
-    }
-
-    fn source_code(&self) -> Option<&dyn miette::SourceCode> {
-        Some(&self.source)
-    }
-
-    fn labels(&self) -> Option<Box<dyn Iterator<Item = LabeledSpan> + '_>> {
-        Some(Box::new(self.labels.iter().cloned()))
-    }
-}
-
-/// Byte range of the first line of `span` within `source` (at least 1 byte).
-/// Boundaries are adjusted to char boundaries so arbitrary spans can never
-/// panic on slicing.
-fn first_line_range(span: &Span, source: &str) -> (usize, usize) {
-    let mut start = span.start_byte.min(source.len());
-    while start < source.len() && !source.is_char_boundary(start) {
-        start += 1;
-    }
-    let rest = &source[start..];
-    let line_len = rest.find('\n').unwrap_or(rest.len());
-    let span_len = span.end_byte.saturating_sub(span.start_byte);
-    let mut len = span_len.min(line_len).max(1).min(source.len() - start);
-    while len > 0 && !source.is_char_boundary(start + len) {
-        len -= 1;
-    }
-    (start, len.max(1))
-}
 
 /// 1-based character column of a byte offset within its line.
 fn char_column(source: &str, byte: usize) -> usize {
@@ -86,101 +36,73 @@ fn slice_source(source: &str, start: usize, end: usize) -> &str {
     &source[start..end]
 }
 
-fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            // Skip ESC [ ... final-letter sequences.
-            let next = chars.next();
-            if next == Some('[') {
-                for nc in chars.by_ref() {
-                    if nc.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            } else if let Some(other) = next {
-                out.push(other);
-            }
-        } else {
-            out.push(c);
-        }
+/// Byte range of the first line of `span` within `source` (at least 1 byte),
+/// adjusted to char boundaries so arbitrary spans can never panic on slicing.
+fn first_line_range(span: &Span, source: &str) -> (usize, usize) {
+    let mut start = span.start_byte.min(source.len());
+    while start < source.len() && !source.is_char_boundary(start) {
+        start += 1;
     }
-    out
+    let rest = &source[start..];
+    let line_len = rest.find('\n').unwrap_or(rest.len());
+    let span_len = span.end_byte.saturating_sub(span.start_byte);
+    let mut len = span_len.min(line_len).max(1).min(source.len() - start);
+    while len > 0 && !source.is_char_boundary(start + len) {
+        len -= 1;
+    }
+    (start, len.max(1))
 }
 
+/// Clean source snippet around the source and sink lines: the few
+/// context lines with `← source: ...` / `← sink` markers at the
+/// end of the relevant lines. No diagnostic box-drawing.
 fn render_snippet(finding: &Finding, source: &str) -> Option<String> {
-    let (sink_start, sink_len) = first_line_range(&finding.span, source);
-    if sink_start >= source.len() {
+    let total_lines = source.lines().count();
+    let sink_line = finding.span.start_line();
+    if sink_line < 1 || sink_line > total_lines {
         return None;
     }
-    let mut labels = Vec::new();
-    if let Some(trace) = &finding.taint
-        && trace.origin_span.start_byte != finding.span.start_byte
-    {
-        // The first propagation step is the actual source read/parameter
-        // site (the canonical origin span may be the whole handler).
-        let source_span = trace
-            .steps
-            .first()
-            .map(|s| &s.span)
-            .unwrap_or(&trace.origin_span);
-        let (ostart, olen) = first_line_range(source_span, source);
-        let overlaps_sink = ostart < sink_start + sink_len && sink_start < ostart + olen;
-        if ostart < source.len() && !overlaps_sink {
-            labels.push(LabeledSpan::new_with_span(
-                Some(format!("source: {}", trace.origin_name)),
-                SourceSpan::new(ostart.into(), olen),
-            ));
-        }
-    }
-    labels.push(LabeledSpan::new_with_span(
-        Some("sink".to_string()),
-        SourceSpan::new(sink_start.into(), sink_len),
-    ));
-    let severity = if finding.taint.is_some() {
-        Severity::Error
-    } else {
-        Severity::Warning
-    };
-    let diagnostic = SnippetDiagnostic {
-        message: finding.message.clone(),
-        code: finding.rule_id.clone(),
-        severity,
-        source: source.to_string(),
-        labels,
-    };
-    let mut rendered = String::new();
-    let handler = GraphicalReportHandler::new().with_width(100);
-    if handler
-        .render_report(&mut rendered, &diagnostic as &dyn Diagnostic)
-        .is_err()
-    {
-        return Some(fallback_snippet(finding, source, sink_start));
-    }
-    let cleaned = strip_ansi(rendered.trim());
-    if cleaned.is_empty() {
-        Some(fallback_snippet(finding, source, sink_start))
-    } else {
-        Some(cleaned)
-    }
-}
-
-/// Plain-text snippet used when the graphical renderer fails, so a
-/// finding never silently loses its source context.
-fn fallback_snippet(finding: &Finding, source: &str, sink_start: usize) -> String {
-    let line_number = finding.span.start_line();
-    let line = source
+    let source_line = finding
+        .taint
+        .as_ref()
+        .and_then(|trace| trace.steps.first().map(|step| step.span.start_line()))
+        .filter(|line| *line >= 1 && *line <= total_lines);
+    let first = sink_line
+        .min(source_line.unwrap_or(sink_line))
+        .saturating_sub(1)
+        .max(1);
+    let last = sink_line
+        .max(source_line.unwrap_or(sink_line))
+        .saturating_add(1)
+        .min(total_lines);
+    let width = last.to_string().len();
+    let mut out: Vec<String> = Vec::new();
+    for (offset, line) in source
         .lines()
-        .nth(line_number.saturating_sub(1))
-        .unwrap_or("");
-    let column = char_column(source, sink_start);
-    format!(
-        "{} | {line}\n{} | {}^\n    sink",
-        line_number,
-        line_number,
-        " ".repeat(column.saturating_sub(1))
-    )
+        .skip(first - 1)
+        .take(last - first + 1)
+        .enumerate()
+    {
+        let number = first + offset;
+        let marker = match (source_line, number == sink_line) {
+            (Some(sl), true) if sl == number => match &finding.taint {
+                Some(trace) => format!("  ← source and sink: {}", trace.origin_name),
+                None => "  ← sink".to_string(),
+            },
+            (Some(sl), false) if sl == number => match &finding.taint {
+                Some(trace) => format!("  ← source: {}", trace.origin_name),
+                None => String::new(),
+            },
+            (_, true) => "  ← sink".to_string(),
+            _ => String::new(),
+        };
+        out.push(format!("{number:>width$} | {line}{marker}"));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join("\n"))
+    }
 }
 
 /// One finding as terminal text: headline, route, taint trace, snippet.

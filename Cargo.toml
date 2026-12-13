@@ -11,7 +11,6 @@ repository = "https://github.com/jojin1709/sast-kit"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 ignore = "0.4.35"
-miette = { version = "7.6.0", features = ["fancy"] }
 petgraph = "0.8.3"
 rayon = "1.12.0"
 serde = { version = "1.0.230", features = ["derive"] }

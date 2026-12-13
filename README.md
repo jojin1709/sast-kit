@@ -108,7 +108,7 @@ Real output of `scanner scan --path tests\fixtures\vuln_app.py --rules rules` on
 Windows (exit code 1):
 
 <details>
-<summary>Full terminal output (5 findings, miette snippets)</summary>
+<summary>Full terminal output (5 findings)</summary>
 
 ```text
 Scanned 1 Python file(s).
@@ -126,83 +126,40 @@ GET      /fetch                       fetch_url                Protected
 POST     /users                       create_user              Unprotected
 
 Findings: 5
-tests\fixtures\vuln_app.py:23:5: python.sqli.execute: tainted data reaches SQL sink
+C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:23:5: python.sqli.execute: tainted data reaches SQL sink
   route: GET /users/<int:user_id> handler get_user
-  taint: user_id (tests\fixtures\vuln_app.py:21) -> assignment (tests\fixtures\vuln_app.py:22)
-  python.sqli.execute
-
-    x tainted data reaches SQL sink
-      ,-[21:1]
-   20 | @login_required
-   21 | def get_user(user_id):
-      : ^^^^^^^^^^^|^^^^^^^^^^
-      :            `-- source: user_id
-   22 |     query = f"SELECT id, name FROM users WHERE id = {user_id}"
-   23 |     cursor.execute(query)
-      :     ^^^^^^^^^^|^^^^^^^^^^
-      :               `-- sink
-   24 |     return {"id": user_id}
-      `----
-tests\fixtures\vuln_app.py:29:14: python.cmdi.subprocess: tainted data reaches command sink
+  taint: user_id (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:21) -> assignment (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:22)
+  20 | @login_required
+  21 | def get_user(user_id):  ← source: user_id
+  22 |     query = f"SELECT id, name FROM users WHERE id = {user_id}"
+  23 |     cursor.execute(query)  ← sink
+  24 |     return {"id": user_id}
+C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:29:14: python.cmdi.subprocess: tainted data reaches command sink
   route: GET /run handler run_command
-  taint: cmd (tests\fixtures\vuln_app.py:28)
-  python.cmdi.subprocess
-
-    x tainted data reaches command sink
-      ,-[28:1]
-   27 | @fastapi_app.get("/run")
-   28 | def run_command(cmd: str, user=Depends(get_current_user)):
-      : ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-      :                              `-- source: cmd
-   29 |     result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-      :              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-      :                                             `-- sink
-   30 |     return {"output": result.stdout}
-      `----
-tests\fixtures\vuln_app.py:37:10: python.path-traversal.open: tainted data reaches file path sink
+  taint: cmd (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:28)
+  27 | @fastapi_app.get("/run")
+  28 | def run_command(cmd: str, user=Depends(get_current_user)):  ← source: cmd
+  29 |     result = subprocess.run(cmd, shell=True, capture_output=True, text=True)  ← sink
+  30 |     return {"output": result.stdout}
+C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:37:10: python.path-traversal.open: tainted data reaches file path sink
   route: GET /file handler read_file
-  taint: request.args (tests\fixtures\vuln_app.py:35) -> assignment (tests\fixtures\vuln_app.py:36)
-  python.path-traversal.open
-
-    x tainted data reaches file path sink
-      ,-[36:5]
-   35 | def read_file():
-   36 |     path = request.args["id"]
-      :     ^^|^
-      :       `-- source: request.args
-   37 |     with open(path) as fh:
-      :          ^^^^^|^^^^
-      :               `-- sink
-   38 |         return {"content": fh.read()}
-      `----
-tests\fixtures\vuln_app.py:43:16: python.ssrf.requests: tainted data reaches URL sink
+  taint: request.args (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:35) -> assignment (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:36)
+  35 | def read_file():
+  36 |     path = request.args["id"]  ← source: request.args
+  37 |     with open(path) as fh:  ← sink
+  38 |         return {"content": fh.read()}
+C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:43:16: python.ssrf.requests: tainted data reaches URL sink
   route: GET /fetch handler fetch_url
-  taint: url (tests\fixtures\vuln_app.py:42)
-  python.ssrf.requests
-
-    x tainted data reaches URL sink
-      ,-[42:1]
-   41 | @fastapi_app.get("/fetch")
-   42 | def fetch_url(url: str, user=Depends(get_current_user)):
-      : ^^^^^^^^^^^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^^^^^^^^^^
-      :                             `-- source: url
-   43 |     response = requests.get(url)
-      :                ^^^^^^^^|^^^^^^^^
-      :                        `-- sink
-   44 |     return {"status": response.status_code}
-      `----
-tests\fixtures\vuln_app.py:48:1: python.auth.missing-route-auth: POST /users handler create_user has no visible auth
+  taint: url (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:42)
+  41 | @fastapi_app.get("/fetch")
+  42 | def fetch_url(url: str, user=Depends(get_current_user)):  ← source: url
+  43 |     response = requests.get(url)  ← sink
+  44 |     return {"status": response.status_code}
+C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:48:1: python.auth.missing-route-auth: POST /users handler create_user has no visible auth
   route: POST /users handler create_user
-  python.auth.missing-route-auth
-
-    ! POST /users handler create_user has no visible auth
-      ,-[48:1]
-   47 | @app.route("/users", methods=["POST"])
-   48 | def create_user():
-      : ^^^^^^^^^|^^^^^^^^
-      :          `-- sink
-   49 |     data = request.get_json()
-      `----
+  47 | @app.route("/users", methods=["POST"])
+  48 | def create_user():  ← sink
+  49 |     data = request.get_json()
 ```
 
 </details>
@@ -241,7 +198,7 @@ flowchart LR
 | `src/ir/` | Python → IR (`Assign`, `Call`, `Load`, `Store`, `Return`, `Unknown`) over petgraph CFGs, with spans and import-alias resolution. |
 | `src/analysis/` | Route/auth extraction, the taint engine, sink/sanitizer rules, and `sast-ignore` suppression. |
 | `src/cli.rs` | `scanner scan` command and exit codes. |
-| `src/report/` | Terminal traces with miette snippets and SARIF 2.1.0 (`codeFlows`, fingerprints). |
+| `src/report/` | Clean terminal traces (Route → Source → Sink summaries with source snippets) and SARIF 2.1.0 (`codeFlows`, fingerprints). |
 
 ---
 
@@ -318,7 +275,7 @@ Exact-output fixture tests live in `tests/fixtures/`: `vuln_app.py` produces exa
 | 2 | IR lowering + per-function CFGs | ✅ |
 | 3 | Routes and auth extraction | ✅ |
 | 4 | Taint engine, rules, `sast-ignore` | ✅ |
-| 5 | Terminal traces (miette) + SARIF 2.1.0 | ✅ |
+| 5 | Terminal traces + SARIF 2.1.0 | ✅ |
 
 ---
 
