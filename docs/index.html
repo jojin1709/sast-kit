@@ -316,36 +316,36 @@ GET      /fetch                       fetch_url                Protected
 POST     /users                       create_user              Unprotected
 
 Findings: 5
-C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:23:5: python.sqli.execute: tainted data reaches SQL sink
+vuln_app.py:23:5: python.sqli.execute: tainted data reaches SQL sink
   route: GET /users/&lt;int:user_id&gt; handler get_user
-  taint: user_id (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:21) -&gt; assignment (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:22)
+  taint: user_id (vuln_app.py:21) -&gt; assignment (vuln_app.py:22)
   20 | @login_required
   21 | def get_user(user_id):  ← source: user_id
   22 |     query = f&quot;SELECT id, name FROM users WHERE id = {user_id}&quot;
   23 |     cursor.execute(query)  ← sink
   24 |     return {&quot;id&quot;: user_id}
-C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:29:14: python.cmdi.subprocess: tainted data reaches command sink
+vuln_app.py:29:14: python.cmdi.subprocess: tainted data reaches command sink
   route: GET /run handler run_command
-  taint: cmd (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:28)
+  taint: cmd (vuln_app.py:28)
   27 | @fastapi_app.get(&quot;/run&quot;)
   28 | def run_command(cmd: str, user=Depends(get_current_user)):  ← source: cmd
   29 |     result = subprocess.run(cmd, shell=True, capture_output=True, text=True)  ← sink
   30 |     return {&quot;output&quot;: result.stdout}
-C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:37:10: python.path-traversal.open: tainted data reaches file path sink
+vuln_app.py:37:10: python.path-traversal.open: tainted data reaches file path sink
   route: GET /file handler read_file
-  taint: request.args (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:35) -&gt; assignment (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:36)
+  taint: request.args (vuln_app.py:35) -&gt; assignment (vuln_app.py:36)
   35 | def read_file():
   36 |     path = request.args[&quot;id&quot;]  ← source: request.args
   37 |     with open(path) as fh:  ← sink
   38 |         return {&quot;content&quot;: fh.read()}
-C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:43:16: python.ssrf.requests: tainted data reaches URL sink
+vuln_app.py:43:16: python.ssrf.requests: tainted data reaches URL sink
   route: GET /fetch handler fetch_url
-  taint: url (C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:42)
+  taint: url (vuln_app.py:42)
   41 | @fastapi_app.get(&quot;/fetch&quot;)
   42 | def fetch_url(url: str, user=Depends(get_current_user)):  ← source: url
   43 |     response = requests.get(url)  ← sink
   44 |     return {&quot;status&quot;: response.status_code}
-C:\Users\jojin\Downloads\sast-kit\sast-kit\tests\fixtures\vuln_app.py:48:1: python.auth.missing-route-auth: POST /users handler create_user has no visible auth
+vuln_app.py:48:1: python.auth.missing-route-auth: POST /users handler create_user has no visible auth
   route: POST /users handler create_user
   47 | @app.route(&quot;/users&quot;, methods=[&quot;POST&quot;])
   48 | def create_user():  ← sink

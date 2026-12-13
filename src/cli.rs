@@ -150,10 +150,13 @@ fn scan(args: ScanArgs) -> Result<u8> {
             &files,
             &report,
             unknown_ops,
-            &routes,
-            &findings,
-            &sources,
-            &unknown_by_kind,
+            &args.path,
+            &TerminalData {
+                routes: &routes,
+                findings: &findings,
+                sources: &sources,
+                unknown_by_kind: &unknown_by_kind,
+            },
         ),
         Format::Sarif => crate::report::render_sarif(&findings, &rules, &args.path, &sources)?,
     };
@@ -186,15 +189,24 @@ fn scan(args: ScanArgs) -> Result<u8> {
     })
 }
 
+struct TerminalData<'a> {
+    routes: &'a [RouteInfo],
+    findings: &'a [Finding],
+    sources: &'a HashMap<PathBuf, String>,
+    unknown_by_kind: &'a std::collections::BTreeMap<String, usize>,
+}
+
 fn render_terminal(
     files: &[PathBuf],
     report: &ParseReport,
     unknown_ops: usize,
-    routes: &[RouteInfo],
-    findings: &[Finding],
-    sources: &HashMap<PathBuf, String>,
-    unknown_by_kind: &std::collections::BTreeMap<String, usize>,
+    scan_root: &std::path::Path,
+    data: &TerminalData<'_>,
 ) -> String {
+    let routes = data.routes;
+    let findings = data.findings;
+    let sources = data.sources;
+    let unknown_by_kind = data.unknown_by_kind;
     let mut out = format!(
         "Scanned {} Python file(s).\nParsed successfully: {}\nPartially parsed: {}\nSkipped: {}\nUnknown ops: {}\n",
         files.len(),
@@ -235,7 +247,7 @@ fn render_terminal(
     }
     for finding in findings {
         let source = sources.get(&finding.span.path).map(String::as_str);
-        out.push_str(&crate::report::render_finding(finding, source));
+        out.push_str(&crate::report::render_finding(finding, source, scan_root));
     }
     out
 }
@@ -252,10 +264,13 @@ mod tests {
             &files,
             &report,
             3,
-            &[],
-            &[],
-            &HashMap::new(),
-            &std::collections::BTreeMap::new(),
+            std::path::Path::new("."),
+            &TerminalData {
+                routes: &[],
+                findings: &[],
+                sources: &HashMap::new(),
+                unknown_by_kind: &std::collections::BTreeMap::new(),
+            },
         );
         assert!(text.contains("Scanned 2 Python file(s)."));
         assert!(text.contains("Parsed successfully: 0"));
@@ -290,10 +305,13 @@ mod tests {
             &files,
             &report,
             0,
-            &routes,
-            &[],
-            &HashMap::new(),
-            &std::collections::BTreeMap::new(),
+            std::path::Path::new("."),
+            &TerminalData {
+                routes: &routes,
+                findings: &[],
+                sources: &HashMap::new(),
+                unknown_by_kind: &std::collections::BTreeMap::new(),
+            },
         );
         assert!(text.contains("Routes:"));
         assert!(text.contains("Method"));

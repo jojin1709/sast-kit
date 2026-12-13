@@ -105,15 +105,42 @@ fn render_snippet(finding: &Finding, source: &str) -> Option<String> {
     }
 }
 
+/// Path shown in terminal output: relative to the scan root when the
+/// finding lives under it, so absolute home-directory paths (usernames)
+/// are never printed. A single-file scan root displays just the file name.
+pub fn display_path(path: &Path, scan_root: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(scan_root) {
+        if rel.as_os_str().is_empty() {
+            // The scan root is this file itself: show just its name.
+            if let Some(name) = path.file_name() {
+                return name.to_string_lossy().into_owned();
+            }
+        } else {
+            let joined: Vec<String> = rel
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                    std::path::Component::ParentDir => Some("..".to_string()),
+                    _ => None,
+                })
+                .collect();
+            if !joined.is_empty() {
+                return joined.join("/");
+            }
+        }
+    }
+    path.display().to_string()
+}
+
 /// One finding as terminal text: headline, route, taint trace, snippet.
-pub fn render_finding(finding: &Finding, source: Option<&str>) -> String {
+pub fn render_finding(finding: &Finding, source: Option<&str>, scan_root: &Path) -> String {
     let start_column = source
         .map(|s| char_column(s, finding.span.start_byte))
         .unwrap_or_else(|| finding.span.start_column());
     let note_prefix = if finding.is_note { "[note] " } else { "" };
     let mut out = format!(
         "{note_prefix}{}:{}:{}: {}: {}\n",
-        finding.span.path.display(),
+        display_path(&finding.span.path, scan_root),
         finding.span.start_line(),
         start_column,
         finding.rule_id,
@@ -126,14 +153,14 @@ pub fn render_finding(finding: &Finding, source: Option<&str>) -> String {
         let mut parts = vec![format!(
             "{} ({}:{})",
             trace.origin_name,
-            trace.origin_span.path.display(),
+            display_path(&trace.origin_span.path, scan_root),
             trace.origin_span.start_line()
         )];
         for step in trace.steps.iter().skip(1) {
             parts.push(format!(
                 "{} ({}:{})",
                 step.description,
-                step.span.path.display(),
+                display_path(&step.span.path, scan_root),
                 step.span.start_line()
             ));
         }
@@ -609,7 +636,7 @@ mod tests {
     fn terminal_finding_includes_route_taint_and_snippet() {
         let source = "def h(q):\n    cursor.execute(q)\n";
         let finding = sample_finding(0, 14);
-        let text = render_finding(&finding, Some(source));
+        let text = render_finding(&finding, Some(source), Path::new("."));
         assert!(text.contains("python.sqli.execute"), "text: {text}");
         assert!(text.contains("route: GET /x handler h"), "text: {text}");
         assert!(text.contains("taint: q"), "text: {text}");
@@ -757,6 +784,27 @@ mod tests {
         );
         // Byte column would be one higher (é is two bytes).
         assert_eq!(expected, cursor_byte as u64);
+    }
+
+    #[test]
+    fn display_path_never_shows_absolute_home_paths() {
+        let root = Path::new("/home/someuser/project");
+        assert_eq!(
+            display_path(Path::new("/home/someuser/project/app.py"), root),
+            "app.py"
+        );
+        assert_eq!(
+            display_path(Path::new("/home/someuser/project/sub/app.py"), root),
+            "sub/app.py"
+        );
+        // Single-file scan root: just the file name.
+        assert_eq!(
+            display_path(
+                Path::new("/home/someuser/project/app.py"),
+                Path::new("/home/someuser/project/app.py"),
+            ),
+            "app.py"
+        );
     }
 
     #[test]
